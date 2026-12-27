@@ -35,7 +35,7 @@ Keeping track of manually installed packages across different machines or after 
 1.  **Clone the repository:**
     ```bash
     git clone https://github.com/0xKyran/AptSync.git
-    cd aptsync
+    cd AptSync
     ```
 2.  **Build the release binary:**
     ```bash
@@ -110,7 +110,7 @@ aptsync list --detailed
 ### Options
 
 *   `--help`: Show help information.
-*   `--dry-run`: Show the changes that *would* be made without actually running `apt-get` or modifying the database.
+*   `--dry-run`: Show the changes that *would* be made without actually running `apt-get` or modifying the database. Before a baseline exists, it only reports how many packages would be recorded.
 *   `-y`, `--yes`: Skip the confirmation prompt before installing/removing packages. Use with caution!
 
 ## How it Works (Simplified)
