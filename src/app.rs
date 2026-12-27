@@ -19,9 +19,7 @@ pub struct AptSync {
 impl AptSync {
     pub fn new(dry_run: bool, skip_prompt: bool) -> Result<Self> {
         let home = utils::get_user_home()?;
-        let config_dir = home.join(".config").join("aptsync");
-        let db_path = config_dir.join("packages.db");
-        fs::create_dir_all(&config_dir)?;
+        let db_path = home.join(".config").join("aptsync").join("packages.db");
         Ok(Self {
             db_path,
             dry_run,
@@ -32,6 +30,9 @@ impl AptSync {
     fn ensure_db_initialized(&self) -> Result<()> {
         if !self.db_path.exists() {
             println!("Database file not found at '{}'. Initializing...", self.db_path.display());
+            if let Some(dir) = self.db_path.parent() {
+                fs::create_dir_all(dir)?;
+            }
             db::init_db(&self.db_path)?;
             println!("Database structure initialized.");
         }
@@ -113,8 +114,18 @@ impl AptSync {
 
 
     pub fn update(&self) -> Result<()> {
-        self.ensure_db_initialized()?;
         utils::check_sudo()?;
+
+        // --- Dry run before a baseline exists: report it without touching the disk ---
+        if self.dry_run && (!self.db_path.exists() || is_db_empty(&self.db_path)?) {
+            let baseline = utils::get_manual_packages()?;
+            println!("No baseline has been established yet.");
+            println!("The first real run would record {} manually installed packages as the baseline.", baseline.len());
+            println!("\n-- Dry run enabled. No changes will be applied to the system or database. --");
+            return Ok(());
+        }
+
+        self.ensure_db_initialized()?;
 
         // --- Handle first run: Populate database with baseline and exit ---
         if is_db_empty(&self.db_path)? {
