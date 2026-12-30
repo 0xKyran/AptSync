@@ -18,7 +18,7 @@ pub struct AptSync {
     db_path: PathBuf,
     dry_run: bool,
     skip_prompt: bool,
-    /// Overrides the host name used for `@host` blocks
+    /// Overrides the host name used for `host=` imports
     host: Option<String>,
 }
 
@@ -69,10 +69,8 @@ impl AptSync {
 # Add a third-party repository with its signing key:
 # @source docker https://download.docker.com/linux/ubuntu {codename} stable key=https://download.docker.com/linux/ubuntu/gpg
 # Use @import ./path/to/another.apt to include other files.
-# Limit lines to certain machines, by host name:
-# @host laptop
-# tlp
-# @end
+# Limit an import to certain machines, by host name:
+# @import ./laptop.apt host=laptop
 "#;
             fs::write(&config_path, config_content)?;
             println!("Created '{}' in the current directory.", config_path.display());
@@ -180,10 +178,10 @@ impl AptSync {
         };
         let config = config::parse_config_file(config_path, &host)?;
         if config.hosts.contains(&host.to_lowercase()) {
-            println!("Using the @host blocks for '{}'.", host);
+            println!("Including the imports for host '{}'.", host);
         } else if !config.hosts.is_empty() {
             let hosts: Vec<&str> = config.hosts.iter().map(String::as_str).collect();
-            println!("Warning: no @host block applies to this machine ('{}'). Known hosts: {}", host, hosts.join(", "));
+            println!("Warning: no host= import applies to this machine ('{}'). Known hosts: {}", host, hosts.join(", "));
         }
         let desired = config.packages;
         let desired_packages: HashSet<String> = desired.keys().cloned().collect();
