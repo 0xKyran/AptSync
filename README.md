@@ -12,7 +12,7 @@ Keeping track of manually installed packages across different machines or after 
 *   **Simple Configuration:** Uses a plain text file with one package per line and support for comments (`#`).
 *   **Version Pinning:** Pin a package with `package=version`. Pins also hold during a plain `apt upgrade`.
 *   **External Sources:** Declare third-party APT repositories and their signing keys with `@source`.
-*   **Per-machine Configuration:** Share one configuration between machines with `@host` blocks.
+*   **Per-machine Configuration:** Share one configuration between machines with `@import ./laptop.apt host=laptop`.
 *   **Modular Configuration:** Supports importing other configuration files using `@import ./path/to/file.apt`.
 *   **Baseline Aware:** On the first run, it records your existing manually installed packages as a baseline. These baseline packages won't be removed unless you explicitly add them to your `configuration.apt` and later remove them.
 *   **Syncing:**
@@ -129,25 +129,17 @@ docker-ce
 
 #### Per-machine configuration
 
-Lines between `@host` and `@end` only apply to the named machines. Everything else is shared.
+Add `host=` to an `@import` to use that file only on the named machines. Everything else is shared.
 
 ```
 git
-
-@host laptop
-tlp
-@end
-
-@host desktop workstation
-steam
-@import ./gaming.apt
-@end
+@import ./laptop.apt host=laptop
+@import ./gaming.apt host=desktop,workstation
 ```
 
 *   The name is the host name without its domain (`hostname -s`), and upper or lower case does not matter.
-*   A block can contain packages, pins, `@source` and `@import`. Blocks cannot be nested.
-*   Lines for other machines count as not configured, so renaming a machine can remove packages. `update` warns if there are `@host` blocks but none for this machine.
-*   Use `--host <name>` to use the blocks of another machine, for example `sudo aptsync --dry-run --host laptop update`.
+*   Imports for other machines count as not configured, so renaming a machine can remove packages. `update` warns if there are `host=` imports but none for this machine.
+*   Use `--host <name>` to use the imports of another machine, for example `sudo aptsync --dry-run --host laptop update`.
 
 ### 3. First Update (Establish Baseline)
 
@@ -198,7 +190,7 @@ aptsync list --detailed
 
 *   `--help`: Show help information.
 *   `--dry-run`: Show the changes that *would* be made, including what `apt-get` would do according to its own simulation, without changing the system or the database. Exits with an error if apt cannot make the changes. Before a baseline exists, it only reports how many packages would be recorded.
-*   `--host <name>`: Use the `@host` blocks of this machine instead of the current one.
+*   `--host <name>`: Use the `host=` imports of this machine instead of the current one.
 *   `-y`, `--yes`: Skip the confirmation prompt before installing/removing packages. Use with caution!
 
 ## How it Works (Simplified)
