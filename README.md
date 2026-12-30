@@ -10,6 +10,7 @@ Keeping track of manually installed packages across different machines or after 
 
 *   **Declarative:** Define your desired packages in `configuration.apt`.
 *   **Simple Configuration:** Uses a plain text file with one package per line and support for comments (`#`).
+*   **Version Pinning:** Pin a package with `package=version`. Pins also hold during a plain `apt upgrade`.
 *   **Modular Configuration:** Supports importing other configuration files using `@import ./path/to/file.apt`.
 *   **Baseline Aware:** On the first run, it records your existing manually installed packages as a baseline. These baseline packages won't be removed unless you explicitly add them to your `configuration.apt` and later remove them.
 *   **Syncing:**
@@ -64,6 +65,28 @@ This will:
 
 Edit the `configuration.apt` file and add the packages you want `aptsync` to manage, one per line.
 
+```
+# Any version
+git
+
+# Exact version, as shown by `apt-cache policy <package>` (including the epoch, if any)
+curl=8.5.0-2ubuntu10
+
+# Any version starting with 1.24.
+nginx=1.24.*
+
+@import ./desktop.apt
+```
+
+#### Version pinning
+
+*   The wildcard `*` is only allowed at the end of a version.
+*   If the installed version does not satisfy the pin, `update` upgrades **or downgrades** the package. The change is listed before the confirmation prompt.
+*   Pins are written to `/etc/apt/preferences.d/aptsync.pref`, so `apt upgrade` respects them too. The file is regenerated from your configuration, so do not edit it by hand.
+*   To unpin, remove the `=version` part and run `update`. The package may then be upgraded to the newest available version.
+*   The version must be available from your configured APT repositories. If it is not, `apt-get install` fails and the previous pins are kept.
+*   If a package is listed both with and without a version (for example through an `@import`), the pin wins. Two different versions for the same package are an error.
+
 
 ### 3. First Update (Establish Baseline)
 
@@ -90,6 +113,7 @@ This will:
 *   Propose installing packages from the config that are missing.
 *   Propose removing packages that are manually installed, *not* in the config, and *not* part of the initial baseline.
 *   Prompt for confirmation (unless `-y` is used).
+*   Write version pins to `/etc/apt/preferences.d/aptsync.pref`.
 *   Execute `apt-get install` and `apt-get remove` as needed.
 *   Update the database to mark configured packages as managed.
 
