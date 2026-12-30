@@ -3,6 +3,7 @@ mod app;
 mod config;
 mod db;
 mod error;
+mod pins;
 mod utils; 
 
 use crate::app::AptSync;
