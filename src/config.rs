@@ -2,7 +2,8 @@
 use crate::error::{AptSyncError, Result};
 use crate::pins::{self, Packages};
 use crate::sources::{Source, Sources};
-use std::collections::HashSet;
+use crate::utils;
+use std::collections::{BTreeSet, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -12,16 +13,19 @@ pub struct Config {
     /// Packages with their pinned version, if they have one.
     pub packages: Packages,
     pub sources: Sources,
+    /// Every machine named by an `@host` block, whether it applies here or not.
+    pub hosts: BTreeSet<String>,
 }
 
 /// Parses the main config file, handling @import directives recursively.
-pub fn parse_config_file(path: &Path) -> Result<Config> {
+/// `@host` blocks for machines other than `host` are skipped.
+pub fn parse_config_file(path: &Path, host: &str) -> Result<Config> {
     // Initialize the visited set for cycle detection
-    parse_config_recursive(path, &mut HashSet::new())
+    parse_config_recursive(path, host, &mut HashSet::new())
 }
 
 // Helper function to handle recursion and prevent cycles
-fn parse_config_recursive(path: &Path, visited_paths: &mut HashSet<PathBuf>) -> Result<Config> {
+fn parse_config_recursive(path: &Path, host: &str, visited_paths: &mut HashSet<PathBuf>) -> Result<Config> {
     // Attempt to get the canonical path early to handle relative paths consistently
     let absolute_path = match path.canonicalize() {
          Ok(p) => p,
@@ -49,9 +53,39 @@ fn parse_config_recursive(path: &Path, visited_paths: &mut HashSet<PathBuf>) -> 
     let mut config = Config::default();
     let base_dir = path.parent().unwrap_or_else(|| Path::new(".")); // Use current dir if path has no parent
 
+    // The @host block we are in: the line it starts on, and whether it applies to this machine
+    let mut host_block: Option<(usize, bool)> = None;
+
     for (line_num, line) in content.lines().enumerate() {
         let line = line.trim();
         if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+
+        let mut words = line.split_whitespace();
+        match words.next() {
+            Some("@host") => {
+                if host_block.is_some() {
+                    return Err(at_line("@host blocks cannot be nested, close the previous one with @end".to_string(), path, line_num));
+                }
+                let names: Vec<&str> = words.collect();
+                if names.is_empty() {
+                    return Err(at_line("Invalid @host, expected '@host <name>...'".to_string(), path, line_num));
+                }
+                let applies = names.iter().any(|name| name.eq_ignore_ascii_case(host));
+                config.hosts.extend(names.iter().map(|name| name.to_lowercase()));
+                host_block = Some((line_num, applies));
+                continue;
+            }
+            Some("@end") => {
+                if words.next().is_some() || host_block.take().is_none() {
+                    return Err(at_line("Unexpected @end".to_string(), path, line_num));
+                }
+                continue;
+            }
+            _ => {}
+        }
+        if let Some((_, false)) = host_block {
             continue;
         }
 
@@ -70,8 +104,9 @@ fn parse_config_recursive(path: &Path, visited_paths: &mut HashSet<PathBuf>) -> 
             let import_path = base_dir.join(import_path_str);
 
             // Recursively parse the imported file
-            match parse_config_recursive(&import_path, visited_paths) {
+            match parse_config_recursive(&import_path, host, visited_paths) {
                 Ok(imported) => {
+                    config.hosts.extend(imported.hosts);
                     for (name, version) in imported.packages {
                         add_package(&mut config.packages, name, version)
                             .map_err(|e| at_line(e, path, line_num))?;
@@ -93,7 +128,8 @@ fn parse_config_recursive(path: &Path, visited_paths: &mut HashSet<PathBuf>) -> 
                 }
             }
         } else if line.split_whitespace().next() == Some("@source") {
-            Source::parse(&line["@source".len()..], base_dir)
+            fill_codename(&line["@source".len()..], utils::get_codename)
+                .and_then(|args| Source::parse(&args, base_dir))
                 .and_then(|(name, source)| add_source(&mut config.sources, name, source))
                 .map_err(|e| at_line(e, path, line_num))?;
         } else {
@@ -123,12 +159,33 @@ fn parse_config_recursive(path: &Path, visited_paths: &mut HashSet<PathBuf>) -> 
         }
     }
 
+    if let Some((line_num, _)) = host_block {
+        return Err(at_line("@host block without @end".to_string(), path, line_num));
+    }
+
     visited_paths.remove(&absolute_path); // Remove after successful parse of this file
     Ok(config)
 }
 
 fn at_line(message: String, path: &Path, line_num: usize) -> AptSyncError {
     AptSyncError::Custom(format!("{} in {}:{}", message, path.display(), line_num + 1))
+}
+
+/// Replaces `{codename}` with the release codename of this system.
+fn fill_codename(
+    args: &str,
+    codename: impl Fn() -> Option<String>,
+) -> std::result::Result<String, String> {
+    let mut args = args.to_string();
+    if args.contains("{codename}") {
+        let codename = codename()
+            .ok_or("Cannot fill in {codename}, /etc/os-release does not contain one")?;
+        args = args.replace("{codename}", &codename);
+    }
+    if args.contains(['{', '}']) {
+        return Err("Unknown placeholder in @source, only {codename} is supported".to_string());
+    }
+    Ok(args)
 }
 
 /// Adds a source. Repeating the same source is fine, reusing its name for another one is not.
@@ -160,5 +217,19 @@ fn add_package(
             Ok(())
         }
         (_, None) => Ok(()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fills_in_the_codename() {
+        let noble = || Some("noble".to_string());
+        assert_eq!(fill_codename("a {codename} b", noble).unwrap(), "a noble b");
+        assert_eq!(fill_codename("a b", || None).unwrap(), "a b");
+        assert!(fill_codename("a {codename}", || None).is_err());
+        assert!(fill_codename("a {release}", noble).is_err());
     }
 }
