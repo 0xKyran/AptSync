@@ -67,6 +67,18 @@ fn find_os_release_value(content: &str, keys: &[&str]) -> Option<String> {
     })
 }
 
+/// Codename of the release that third-party repositories should be picked for.
+/// Ubuntu derivatives have their own codename, but use Ubuntu's repositories.
+pub fn get_codename() -> Option<String> {
+    get_os_release_value(&["UBUNTU_CODENAME", "VERSION_CODENAME"])
+}
+
+/// Returns the name of this machine, without its domain.
+pub fn get_hostname() -> Result<String> {
+    let hostname = fs::read_to_string("/proc/sys/kernel/hostname")?;
+    Ok(hostname.trim().split('.').next().unwrap_or("").to_string())
+}
+
 /// Asks apt for one of its configured directories, for example `Dir::Etc::sourceparts`.
 pub fn get_apt_dir(key: &str) -> Result<PathBuf> {
     let output = Command::new("apt-config")
