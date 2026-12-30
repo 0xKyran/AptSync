@@ -1,4 +1,4 @@
-//! `@host` blocks, with the apt tools replaced by stubs on PATH.
+//! `@import` with `host=`, with the apt tools replaced by stubs on PATH.
 
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
@@ -53,25 +53,30 @@ impl Sandbox {
 }
 
 #[test]
-fn only_blocks_for_this_host_apply() {
+fn only_imports_for_this_host_apply() {
     let sandbox = Sandbox::new("hosts_apply");
-    fs::write(sandbox.root.join("games.apt"), "@host desktop\nsteam\n@end\nlutris\n").unwrap();
+    fs::write(sandbox.root.join("steam.apt"), "steam\n").unwrap();
+    fs::write(
+        sandbox.root.join("games.apt"),
+        "lutris\n@import ./steam.apt host=desktop\n",
+    )
+    .unwrap();
     sandbox.config(
-        "git\n@host laptop\ntlp\n@import ./missing.apt\n@end\n\
-         @host Desktop workstation\n@import ./games.apt\n@end\ncurl\n",
+        "git\n@import ./missing.apt host=laptop\n\
+         @import ./games.apt host=Desktop,workstation\ncurl\n",
     );
 
     let desktop = sandbox.preview("desktop");
     for package in ["steam", "lutris", "curl"] {
         assert!(desktop.contains(&format!("  + {package}\n")), "{desktop}");
     }
-    assert!(!desktop.contains("tlp") && !desktop.contains("Warning"), "{desktop}");
+    assert!(!desktop.contains("Warning"), "{desktop}");
 
     let workstation = sandbox.preview("WORKSTATION");
     assert!(workstation.contains("  + lutris\n") && !workstation.contains("steam"), "{workstation}");
 
     let server = sandbox.preview("server");
-    assert!(server.contains("no @host block applies to this machine ('server')"), "{server}");
+    assert!(server.contains("no host= import applies to this machine ('server')"), "{server}");
     assert!(server.contains("  + curl\n") && !server.contains("lutris"), "{server}");
 }
 
@@ -80,7 +85,8 @@ fn uses_the_name_of_this_machine_by_default() {
     let sandbox = Sandbox::new("hosts_default");
     let hostname = fs::read_to_string("/proc/sys/kernel/hostname").unwrap();
     let hostname = hostname.trim().split('.').next().unwrap();
-    sandbox.config(&format!("git\n@host {hostname}\ntlp\n@end\n"));
+    fs::write(sandbox.root.join("mine.apt"), "tlp\n").unwrap();
+    sandbox.config(&format!("git\n@import ./mine.apt host={hostname}\n"));
 
     let output = sandbox.run(&["--dry-run", "update"]);
 
@@ -88,18 +94,13 @@ fn uses_the_name_of_this_machine_by_default() {
 }
 
 #[test]
-fn malformed_blocks_are_rejected() {
+fn an_invalid_host_option_is_rejected() {
     let sandbox = Sandbox::new("hosts_malformed");
-    for (config, message) in [
-        ("@host\ngit\n@end\n", "Invalid @host"),
-        ("@host a\ngit\n", "@host block without @end in configuration.apt:1"),
-        ("git\n@end\n", "Unexpected @end"),
-        ("@host a\n@host b\n@end\n@end\n", "cannot be nested"),
-    ] {
-        sandbox.config(config);
-        let output = sandbox.run(&["--dry-run", "--host", "x", "update"]);
-        assert!(!output.status.success(), "{config}");
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        assert!(stderr.contains(message), "{stderr}");
-    }
+    sandbox.config("git\n@import ./a.apt hosts=laptop\n");
+
+    let output = sandbox.run(&["--dry-run", "update"]);
+
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("Invalid @import") && stderr.contains("configuration.apt:2"), "{stderr}");
 }
