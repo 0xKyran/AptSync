@@ -3,6 +3,7 @@ use crate::config;
 use crate::db::{self, PackageInfo, get_all_tracked_packages, mark_package_installed, remove_package_tracking, is_db_empty, first_run_populate};
 use crate::error::{AptSyncError, Result};
 use crate::pins;
+use crate::preview::{self, Change, StagedPins};
 use crate::sources;
 use crate::utils;
 use std::collections::HashSet;
@@ -276,9 +277,73 @@ impl AptSync {
             }
         }
 
+        // --- Ask apt what this would really do ---
+        let mut simulation_failed = false;
+        if !no_changes {
+            let staged_pins = if pins_changed {
+                Some(StagedPins::new(&pins_path, &new_pins)?)
+            } else {
+                None
+            };
+            let mut extra_changes: Vec<Change> = Vec::new();
+            let mut problems: Vec<String> = Vec::new();
+            let mut simulate = |args: &[&str]| -> Result<()> {
+                match preview::simulate(args, staged_pins.as_ref())? {
+                    Ok(changes) => extra_changes.extend(changes),
+                    Err(problem) => problems.push(problem),
+                }
+                Ok(())
+            };
+            if !to_install_vec.is_empty() {
+                simulate(&preview::install_args(&to_install_vec, !version_changes.is_empty()))?;
+            }
+            if !to_remove_vec.is_empty() {
+                simulate(&preview::remove_args(&to_remove_vec))?;
+            }
+
+            // Leave out what was already listed above
+            extra_changes.retain(|change| match (&change.old, &change.new) {
+                (_, None) => !to_remove_vec.contains(&change.name),
+                (None, _) => !install_candidates.contains(&&change.name),
+                _ => !version_changes.iter().any(|(name, _, _)| *name == change.name),
+            });
+            if !extra_changes.is_empty() {
+                println!("\nApt would also make these changes (simulated):");
+                for change in &extra_changes {
+                    match (&change.old, &change.new) {
+                        (None, Some(new)) => println!("  + {} {}", change.name, new),
+                        (Some(old), Some(new)) => println!("  ~ {} {} -> {}", change.name, old, new),
+                        _ if desired.contains_key(&change.name) => {
+                            println!("  - {} (WARNING: this package is in your configuration)", change.name)
+                        }
+                        _ => println!("  - {}", change.name),
+                    }
+                }
+            } else if problems.is_empty() {
+                println!("\nApt would make no other changes (simulated).");
+            }
+
+            if !problems.is_empty() {
+                if source_plan.changed.is_empty() {
+                    simulation_failed = true;
+                    println!("\nApt cannot make these changes (simulated):");
+                } else {
+                    println!("\nApt could not simulate this. Packages from new sources are unknown until those are set up:");
+                }
+                for line in problems.iter().flat_map(|problem| problem.lines()) {
+                    println!("  {}", line);
+                }
+            }
+        }
+
         // --- Handle dry run ---
         if self.dry_run {
             println!("\n-- Dry run enabled. No changes will be applied to the system or database. --");
+            if simulation_failed {
+                return Err(AptSyncError::Custom(
+                    "The configuration cannot be applied. If the package lists are old, run 'sudo apt-get update' first.".to_string(),
+                ));
+            }
             return Ok(());
         }
 
@@ -354,13 +419,9 @@ impl AptSync {
             if !to_install_vec.is_empty() { // Run install even if only ensuring existing packages
                 let pkgs_to_install_str: Vec<&str> = to_install_vec.iter().map(|s| s.as_str()).collect();
                 println!("Ensuring packages are installed: {}...", pkgs_to_install_str.join(" "));
-                let mut install = Command::new("apt-get");
-                install.args(["install", "-y"]);
-                if !version_changes.is_empty() {
-                    // With -y, apt refuses to downgrade unless told otherwise
-                    install.arg("--allow-downgrades");
-                }
-                let install_result = install.args(&pkgs_to_install_str).status();
+                let install_result = Command::new("apt-get")
+                    .args(preview::install_args(&to_install_vec, !version_changes.is_empty()))
+                    .status();
 
                 // Nothing was installed, so do not leave the new pins behind
                 if pins_changed && !matches!(&install_result, Ok(status) if status.success()) {
@@ -387,9 +448,7 @@ impl AptSync {
                 let pkgs_to_remove_str: Vec<&str> = to_remove_vec.iter().map(|s| s.as_str()).collect();
                 println!("Removing packages not in configuration: {}...", pkgs_to_remove_str.join(" "));
                 let remove_status = Command::new("apt-get")
-                    .arg("remove")
-                    .arg("-y")
-                    .args(&pkgs_to_remove_str)
+                    .args(preview::remove_args(&to_remove_vec))
                     .status()
                     .map_err(|e| AptSyncError::Custom(format!("Failed to execute 'apt-get remove': {}", e)))?;
 
