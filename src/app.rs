@@ -2,6 +2,7 @@
 use crate::config;
 use crate::db::{self, PackageInfo, get_all_tracked_packages, mark_package_installed, remove_package_tracking, is_db_empty, first_run_populate};
 use crate::error::{AptSyncError, Result};
+use crate::generate;
 use crate::pins;
 use crate::preview::{self, Change, StagedPins};
 use crate::sources;
@@ -42,9 +43,17 @@ impl AptSync {
         Ok(())
     }
 
-    pub fn init(&self) -> Result<()> {
+    pub fn init(&self, from_system: bool) -> Result<()> {
         let config_path = Path::new("configuration.apt");
-        if config_path.exists() {
+        if from_system {
+            if config_path.exists() {
+                return Err(AptSyncError::Custom(format!(
+                    "'{}' already exists. Move it away first, --from-system does not overwrite it.", config_path.display()
+                )));
+            }
+            fs::write(config_path, generate::from_system()?)?;
+            println!("Created '{}' from the packages installed on this system.", config_path.display());
+        } else if config_path.exists() {
             println!("'{}' already exists in the current directory.", config_path.display());
         } else {
             let config_content = r#"# AptSync Configuration File (configuration.apt)
@@ -63,7 +72,11 @@ impl AptSync {
         }
         self.ensure_db_initialized()?;
         println!("\nInitialization complete.");
-        println!("1. Add desired packages to 'configuration.apt'.");
+        if from_system {
+            println!("1. Review 'configuration.apt'. After a sync, removing a line removes that package.");
+        } else {
+            println!("1. Add desired packages to 'configuration.apt'.");
+        }
         println!("2. Run 'sudo aptsync update' to establish baseline (first time) and sync.");
         Ok(())
     }
