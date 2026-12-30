@@ -21,7 +21,7 @@ impl Sandbox {
         sandbox.stub("apt-mark", "printf 'git\\nnginx\\n'");
         sandbox.stub("apt-config", &format!("echo \"DIR='{root}/prefs/'\""));
         sandbox.stub("dpkg-query", "echo 'installed 1.26.0-1'");
-        sandbox.stub("apt-get", &format!("echo \"$@\" >> '{root}/apt.log'"));
+        sandbox.stub("apt-get", &format!("[ \"$1\" = -s ] || echo \"$@\" >> '{root}/apt.log'"));
         assert!(sandbox.run(&["update"]).status.success());
         sandbox
     }
