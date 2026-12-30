@@ -3,12 +3,12 @@
 //!
 //! The file is regenerated from the configuration on every sync, so apt itself
 //! (including a plain `apt upgrade`) keeps pinned packages at their version.
-use crate::error::{AptSyncError, Result};
+use crate::error::Result;
+use crate::utils;
 use std::collections::BTreeMap;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 /// Desired packages, each with an optional pinned version.
 pub type Packages = BTreeMap<String, Option<String>>;
@@ -55,23 +55,9 @@ pub fn pinned_names(content: &str) -> Vec<&str> {
         .collect()
 }
 
-/// Asks apt where its preferences directory is and returns the path of our file in it.
+/// Path of our file in apt's preferences directory.
 pub fn preferences_path() -> Result<PathBuf> {
-    let output = Command::new("apt-config")
-        .args(["shell", "DIR", "Dir::Etc::preferencesparts/d"])
-        .output()
-        .map_err(|e| AptSyncError::Custom(format!("Failed to execute 'apt-config': {}", e)))?;
-
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let dir = stdout
-        .trim()
-        .strip_prefix("DIR='")
-        .and_then(|s| s.strip_suffix('\''))
-        .filter(|s| output.status.success() && !s.is_empty())
-        .ok_or_else(|| {
-            AptSyncError::Custom("Could not determine the apt preferences directory".to_string())
-        })?;
-    Ok(Path::new(dir).join("aptsync.pref"))
+    Ok(utils::get_apt_dir("Dir::Etc::preferencesparts")?.join("aptsync.pref"))
 }
 
 /// Reads the preferences file. A missing file is the same as having no pins.
