@@ -192,13 +192,6 @@ impl AptSync {
         println!("Loaded status for {} packages from database.", db_package_status.len());
 
         // --- Calculate changes ---
-        let to_install_vec: Vec<String> = desired
-            .iter()
-            .map(|(name, version)| match version {
-                Some(version) => format!("{}={}", name, version),
-                None => name.clone(),
-            })
-            .collect();
         let mut to_remove_vec: Vec<String> = Vec::new();
         for pkg_name in &current_manual_packages {
             if !desired_packages.contains(pkg_name) {
@@ -212,15 +205,33 @@ impl AptSync {
             }
         }
 
+        let install_candidates: Vec<&String> = desired
+            .keys()
+            .filter(|name| !current_manual_packages.contains(*name))
+            .collect();
+
+        // Only packages that differ from the configuration are passed to apt,
+        // because 'apt-get install' upgrades every installed package it is given.
+        let mut to_install_vec: Vec<String> = Vec::new();
+        // Already there as a dependency, so these only need to be marked as manually installed
+        let mut to_mark_vec: Vec<&str> = Vec::new();
         // Installed packages whose version does not satisfy their pin: (name, installed, pin)
         let mut version_changes: Vec<(&str, String, &str)> = Vec::new();
         for (name, version) in &desired {
-            if let Some(pin) = version {
-                if let Some(installed) = utils::get_installed_version(name)? {
-                    if !pins::matches(pin, &installed) {
-                        version_changes.push((name, installed, pin));
-                    }
+            let is_manual = current_manual_packages.contains(name);
+            if is_manual && version.is_none() {
+                continue;
+            }
+            let installed = utils::get_installed_version(name)?;
+            match (installed, version) {
+                (Some(installed), Some(pin)) if !pins::matches(pin, &installed) => {
+                    to_install_vec.push(format!("{}={}", name, pin));
+                    version_changes.push((name, installed, pin));
                 }
+                (Some(_), _) if is_manual => {}
+                (Some(_), _) => to_mark_vec.push(name),
+                (None, Some(pin)) => to_install_vec.push(format!("{}={}", name, pin)),
+                (None, None) => to_install_vec.push(name.clone()),
             }
         }
 
@@ -232,9 +243,7 @@ impl AptSync {
         let source_plan = sources::Plan::new(&config.sources)?;
 
         // --- Display proposed changes ---
-        let install_candidates: Vec<_> = desired_packages.difference(&current_manual_packages).collect();
-        let no_real_installs = install_candidates.is_empty() && desired_packages.iter().all(|p| current_manual_packages.contains(p));
-        let no_changes = no_real_installs && to_remove_vec.is_empty() && version_changes.is_empty() && !pins_changed && source_plan.is_empty();
+        let no_changes = install_candidates.is_empty() && to_remove_vec.is_empty() && version_changes.is_empty() && !pins_changed && source_plan.is_empty();
 
         if no_changes {
              println!("\nSystem state matches configuration. No changes needed.");
@@ -255,30 +264,18 @@ impl AptSync {
         }
 
         // Display installs
-        if !to_install_vec.is_empty() {
-            println!("\nPackages to ensure are installed (from config):");
-            if !install_candidates.is_empty() {
-                 for package in &install_candidates {
-                     match &desired[*package] {
-                         Some(version) => println!("  + {} (version {})", package, version),
-                         None => println!("  + {}", package),
-                     }
-                 }
+        if !install_candidates.is_empty() {
+            println!("\nPackages to install (from config):");
+            for package in &install_candidates {
+                if to_mark_vec.contains(&package.as_str()) {
+                    println!("  + {} (already installed, will be marked as manually installed)", package);
+                    continue;
+                }
+                match &desired[*package] {
+                    Some(version) => println!("  + {} (version {})", package, version),
+                    None => println!("  + {}", package),
+                }
             }
-            let already_installed_in_config: Vec<_> = desired_packages.intersection(&current_manual_packages).collect();
-            if !already_installed_in_config.is_empty() && !install_candidates.is_empty() {
-                 println!("  (Plus ensuring {} other configured packages are present)", already_installed_in_config.len());
-            } else if !already_installed_in_config.is_empty() && install_candidates.is_empty() {
-                 println!("  (All configured packages seem to be marked as manually installed already, will ensure state)");
-            } else if already_installed_in_config.is_empty() && install_candidates.is_empty() {
-                 println!("  (Configuration list is empty)");
-            }
-        } else {
-             if to_remove_vec.is_empty() { // Only print if no removals either
-                 println!("\nConfiguration is empty and no manually installed packages to remove.");
-             } else {
-                 println!("\nConfiguration is empty.");
-             }
         }
 
         // Display version changes
@@ -442,11 +439,11 @@ impl AptSync {
                 pins::write(&pins_path, &new_pins)?;
             }
 
-            // 3. Perform installations (ensure desired state)
+            // 3. Install missing packages and change versions
             let mut install_succeeded = true;
-            if !to_install_vec.is_empty() { // Run install even if only ensuring existing packages
+            if !to_install_vec.is_empty() {
                 let pkgs_to_install_str: Vec<&str> = to_install_vec.iter().map(|s| s.as_str()).collect();
-                println!("Ensuring packages are installed: {}...", pkgs_to_install_str.join(" "));
+                println!("Installing packages: {}...", pkgs_to_install_str.join(" "));
                 let install_result = Command::new("apt-get")
                     .args(preview::install_args(&to_install_vec, !version_changes.is_empty()))
                     .status();
@@ -463,10 +460,17 @@ impl AptSync {
                     errors_occurred = true;
                     install_succeeded = false;
                 }
-            } else {
-                // The configuration is empty, so only removals or unpinning can be planned.
-                if !removals_planned {
-                     println!("\nNo packages specified in configuration to install.");
+            }
+            if install_succeeded && !to_mark_vec.is_empty() {
+                println!("Marking packages as manually installed: {}...", to_mark_vec.join(" "));
+                let mark_status = Command::new("apt-mark")
+                    .arg("manual")
+                    .args(&to_mark_vec)
+                    .status()
+                    .map_err(|e| AptSyncError::Custom(format!("Failed to execute 'apt-mark manual': {}", e)))?;
+                if !mark_status.success() {
+                    eprintln!("Error: 'apt-mark manual' command failed for one or more packages.");
+                    errors_occurred = true;
                 }
             }
 

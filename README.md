@@ -98,7 +98,7 @@ nginx=1.24.*
 *   The wildcard `*` is only allowed at the end of a version.
 *   If the installed version does not satisfy the pin, `update` upgrades **or downgrades** the package. The change is listed before the confirmation prompt.
 *   Pins are written to `/etc/apt/preferences.d/aptsync.pref`, so `apt upgrade` respects them too. The file is regenerated from your configuration, so do not edit it by hand.
-*   To unpin, remove the `=version` part and run `update`. The package may then be upgraded to the newest available version.
+*   To unpin, remove the `=version` part and run `update`. The package stays at its version until your next `apt upgrade`.
 *   The version must be available from your configured APT repositories. If it is not, `apt-get install` fails and the previous pins are kept.
 *   Dependencies are not pinned automatically. If a package needs an exact version of another one (for example `curl` and `libcurl4t64`), pin both, otherwise `apt-get` may report unmet dependencies.
 *   If a package is listed both with and without a version (for example through an `@import`), the pin wins. Two different versions for the same package are an error.
@@ -169,7 +169,7 @@ This will:
 *   Prompt for confirmation (unless `-y` is used).
 *   Add, change or remove the sources declared with `@source`.
 *   Write version pins to `/etc/apt/preferences.d/aptsync.pref`.
-*   Execute `apt-get install` and `apt-get remove` as needed.
+*   Execute `apt-get install` and `apt-get remove` for the packages that differ. Installed packages that already match your configuration are not upgraded, use `apt upgrade` for that.
 *   Update the database to mark configured packages as managed.
 
 ### 5. List Managed Packages
@@ -201,6 +201,6 @@ aptsync list --detailed
     *   Gets desired packages from `configuration.apt`.
     *   Gets current manual packages from `apt-mark showmanual`.
     *   Gets package status (baseline/managed) from the DB.
-    *   **Installs**: Any package in the config. `apt install` handles already-installed ones.
+    *   **Installs**: Any package in the config that is not installed, or whose version does not match its pin. Packages that are only installed as a dependency are marked as manually installed.
     *   **Removes**: Any package found by `apt-mark showmanual` that is **NOT** in the config **AND** is **NOT** marked as "baseline" in the DB.
     *   **Updates DB**: Marks all packages from the config as "managed" (`installed_by_aptsync=true`) and removes entries for packages that were removed from the system.
