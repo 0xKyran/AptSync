@@ -4,6 +4,7 @@ use std::collections::HashSet;
 use std::path::PathBuf;
 use std::process::Command;
 use std::env;
+use std::fs;
 
 /// Checks if the current user has root privileges (UID 0).
 pub fn check_sudo() -> Result<()> {
@@ -48,6 +49,22 @@ pub fn get_user_home() -> Result<PathBuf> {
     }
     dirs::home_dir()
         .ok_or_else(|| AptSyncError::Custom("Could not find home directory".to_string()))
+}
+
+/// Returns the first of these fields that is set in /etc/os-release.
+pub fn get_os_release_value(keys: &[&str]) -> Option<String> {
+    find_os_release_value(&fs::read_to_string("/etc/os-release").ok()?, keys)
+}
+
+fn find_os_release_value(content: &str, keys: &[&str]) -> Option<String> {
+    keys.iter().find_map(|key| {
+        content
+            .lines()
+            .filter_map(|line| line.split_once('='))
+            .find(|(name, _)| name == key)
+            .map(|(_, value)| value.trim_matches(['"', '\'']).to_string())
+            .filter(|value| !value.is_empty())
+    })
 }
 
 /// Asks apt for one of its configured directories, for example `Dir::Etc::sourceparts`.
@@ -108,4 +125,18 @@ pub fn get_manual_packages() -> Result<HashSet<String>> {
         }
     }
     Ok(manual_packages)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn finds_the_first_os_release_field_that_is_set() {
+        let content = "ID=linuxmint\nVERSION_CODENAME=\"zena\"\nUBUNTU_CODENAME=noble\nEMPTY=\n";
+        let find = |keys: &[&str]| find_os_release_value(content, keys);
+        assert_eq!(find(&["UBUNTU_CODENAME", "VERSION_CODENAME"]).as_deref(), Some("noble"));
+        assert_eq!(find(&["EMPTY", "VERSION_CODENAME"]).as_deref(), Some("zena"));
+        assert_eq!(find(&["CODENAME"]), None);
+    }
 }
