@@ -4,6 +4,7 @@ mod config;
 mod db;
 mod error;
 mod pins;
+mod preview;
 mod sources;
 mod utils; 
 

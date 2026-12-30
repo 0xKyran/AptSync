@@ -136,6 +136,7 @@ This will:
 *   Check the database (`~/.config/aptsync/packages.db`).
 *   Propose installing packages from the config that are missing.
 *   Propose removing packages that are manually installed, *not* in the config, and *not* part of the initial baseline.
+*   Simulate the changes with `apt-get -s`, and show what apt would do beyond your configuration: extra dependencies, upgrades, and removals of packages that depend on a removed one. The simulation uses the package lists from the last `apt-get update`, and does not know packages from sources that are still being added.
 *   Prompt for confirmation (unless `-y` is used).
 *   Add, change or remove the sources declared with `@source`.
 *   Write version pins to `/etc/apt/preferences.d/aptsync.pref`.
@@ -159,7 +160,7 @@ aptsync list --detailed
 ### Options
 
 *   `--help`: Show help information.
-*   `--dry-run`: Show the changes that *would* be made without actually running `apt-get` or modifying the database. Before a baseline exists, it only reports how many packages would be recorded.
+*   `--dry-run`: Show the changes that *would* be made, including what `apt-get` would do according to its own simulation, without changing the system or the database. Exits with an error if apt cannot make the changes. Before a baseline exists, it only reports how many packages would be recorded.
 *   `-y`, `--yes`: Skip the confirmation prompt before installing/removing packages. Use with caution!
 
 ## How it Works (Simplified)
