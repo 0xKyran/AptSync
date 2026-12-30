@@ -27,6 +27,10 @@ struct Cli {
     /// Skip confirmation prompts
     #[arg(short = 'y', long)]
     yes: bool,
+
+    /// Use the host= imports of this machine instead of the current one
+    #[arg(long, value_name = "NAME")]
+    host: Option<String>,
 }
 
 #[derive(Subcommand)]
@@ -62,7 +66,7 @@ fn main() {
     }
 
     // Create AptSync instance (initialization logic is now in app::new)
-    let apt_sync = match AptSync::new(cli.dry_run, cli.yes) {
+    let apt_sync = match AptSync::new(cli.dry_run, cli.yes, cli.host) {
         Ok(instance) => instance,
         Err(e) => {
             eprintln!("Error initializing AptSync: {}", e);

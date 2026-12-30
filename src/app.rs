@@ -18,16 +18,19 @@ pub struct AptSync {
     db_path: PathBuf,
     dry_run: bool,
     skip_prompt: bool,
+    /// Overrides the host name used for `host=` imports
+    host: Option<String>,
 }
 
 impl AptSync {
-    pub fn new(dry_run: bool, skip_prompt: bool) -> Result<Self> {
+    pub fn new(dry_run: bool, skip_prompt: bool, host: Option<String>) -> Result<Self> {
         let home = utils::get_user_home()?;
         let db_path = home.join(".config").join("aptsync").join("packages.db");
         Ok(Self {
             db_path,
             dry_run,
             skip_prompt,
+            host,
         })
     }
 
@@ -64,8 +67,10 @@ impl AptSync {
 # Pin a version with '=', optionally ending in a wildcard:
 # nginx=1.24.*
 # Add a third-party repository with its signing key:
-# @source docker https://download.docker.com/linux/ubuntu noble stable key=https://download.docker.com/linux/ubuntu/gpg
+# @source docker https://download.docker.com/linux/ubuntu {codename} stable key=https://download.docker.com/linux/ubuntu/gpg
 # Use @import ./path/to/another.apt to include other files.
+# Limit an import to certain machines, by host name:
+# @import ./laptop.apt host=laptop
 "#;
             fs::write(&config_path, config_content)?;
             println!("Created '{}' in the current directory.", config_path.display());
@@ -167,7 +172,17 @@ impl AptSync {
             )));
         }
         println!("Parsing configuration file '{}'...", config_path.display());
-        let config = config::parse_config_file(config_path)?;
+        let host = match &self.host {
+            Some(host) => host.clone(),
+            None => utils::get_hostname()?,
+        };
+        let config = config::parse_config_file(config_path, &host)?;
+        if config.hosts.contains(&host.to_lowercase()) {
+            println!("Including the imports for host '{}'.", host);
+        } else if !config.hosts.is_empty() {
+            let hosts: Vec<&str> = config.hosts.iter().map(String::as_str).collect();
+            println!("Warning: no host= import applies to this machine ('{}'). Known hosts: {}", host, hosts.join(", "));
+        }
         let desired = config.packages;
         let desired_packages: HashSet<String> = desired.keys().cloned().collect();
         println!("Found {} packages listed in configuration.", desired_packages.len());
