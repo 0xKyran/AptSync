@@ -13,12 +13,12 @@ pub struct Config {
     /// Packages with their pinned version, if they have one.
     pub packages: Packages,
     pub sources: Sources,
-    /// Every machine named by an `@host` block, whether it applies here or not.
+    /// Every machine named by a `host=` option, whether it is this one or not.
     pub hosts: BTreeSet<String>,
 }
 
 /// Parses the main config file, handling @import directives recursively.
-/// `@host` blocks for machines other than `host` are skipped.
+/// Imports limited to machines other than `host` are skipped.
 pub fn parse_config_file(path: &Path, host: &str) -> Result<Config> {
     // Initialize the visited set for cycle detection
     parse_config_recursive(path, host, &mut HashSet::new())
@@ -53,53 +53,22 @@ fn parse_config_recursive(path: &Path, host: &str, visited_paths: &mut HashSet<P
     let mut config = Config::default();
     let base_dir = path.parent().unwrap_or_else(|| Path::new(".")); // Use current dir if path has no parent
 
-    // The @host block we are in: the line it starts on, and whether it applies to this machine
-    let mut host_block: Option<(usize, bool)> = None;
-
     for (line_num, line) in content.lines().enumerate() {
         let line = line.trim();
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
 
-        let mut words = line.split_whitespace();
-        match words.next() {
-            Some("@host") => {
-                if host_block.is_some() {
-                    return Err(at_line("@host blocks cannot be nested, close the previous one with @end".to_string(), path, line_num));
-                }
-                let names: Vec<&str> = words.collect();
-                if names.is_empty() {
-                    return Err(at_line("Invalid @host, expected '@host <name>...'".to_string(), path, line_num));
-                }
-                let applies = names.iter().any(|name| name.eq_ignore_ascii_case(host));
-                config.hosts.extend(names.iter().map(|name| name.to_lowercase()));
-                host_block = Some((line_num, applies));
-                continue;
-            }
-            Some("@end") => {
-                if words.next().is_some() || host_block.take().is_none() {
-                    return Err(at_line("Unexpected @end".to_string(), path, line_num));
-                }
-                continue;
-            }
-            _ => {}
-        }
-        if let Some((_, false)) = host_block {
-            continue;
-        }
-
         if line.starts_with("@import") {
-            let parts: Vec<&str> = line.split_whitespace().collect();
-            if parts.len() != 2 {
-                visited_paths.remove(&absolute_path); // Clean up before returning error
-                return Err(AptSyncError::Custom(format!(
-                    "Invalid @import syntax in {}:{} - Expected '@import <path>'",
-                    path.display(),
-                    line_num + 1
-                )));
+            let (import_path_str, hosts) = parse_import(line)
+                .map_err(|e| at_line(e, path, line_num))?;
+            if !hosts.is_empty() {
+                let applies = hosts.iter().any(|name| name.eq_ignore_ascii_case(host));
+                config.hosts.extend(hosts.iter().map(|name| name.to_lowercase()));
+                if !applies {
+                    continue;
+                }
             }
-            let import_path_str = parts[1];
             // Resolve the import path relative to the current file's directory
             let import_path = base_dir.join(import_path_str);
 
@@ -159,16 +128,29 @@ fn parse_config_recursive(path: &Path, host: &str, visited_paths: &mut HashSet<P
         }
     }
 
-    if let Some((line_num, _)) = host_block {
-        return Err(at_line("@host block without @end".to_string(), path, line_num));
-    }
-
     visited_paths.remove(&absolute_path); // Remove after successful parse of this file
     Ok(config)
 }
 
 fn at_line(message: String, path: &Path, line_num: usize) -> AptSyncError {
     AptSyncError::Custom(format!("{} in {}:{}", message, path.display(), line_num + 1))
+}
+
+/// Parses `@import <path> [host=<name,...>]`.
+/// Returns the path and the machines it is limited to, which is empty for all machines.
+fn parse_import(line: &str) -> std::result::Result<(&str, Vec<&str>), String> {
+    let words: Vec<&str> = line.split_whitespace().collect();
+    let (path, hosts) = match words[..] {
+        ["@import", path] => (path, Some(Vec::new())),
+        ["@import", path, option] => {
+            (path, option.strip_prefix("host=").map(|names| names.split(',').collect()))
+        }
+        _ => ("", None),
+    };
+    hosts
+        .filter(|hosts| !hosts.contains(&""))
+        .map(|hosts| (path, hosts))
+        .ok_or_else(|| "Invalid @import, expected '@import <path> [host=<name,...>]'".to_string())
 }
 
 /// Replaces `{codename}` with the release codename of this system.
@@ -223,6 +205,15 @@ fn add_package(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parses_imports() {
+        assert_eq!(parse_import("@import ./a.apt"), Ok(("./a.apt", vec![])));
+        assert_eq!(parse_import("@import ./a.apt host=x,y"), Ok(("./a.apt", vec!["x", "y"])));
+        for bad in ["", " a b", " a host=", " a host=x,", " a host=x, y", " a host=x host=y", "x a"] {
+            assert!(parse_import(&format!("@import{bad}")).is_err(), "{bad}");
+        }
+    }
 
     #[test]
     fn fills_in_the_codename() {
