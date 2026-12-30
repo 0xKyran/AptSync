@@ -32,7 +32,7 @@ impl Sandbox {
                  echo \"DIR='{root}/$d/'\""
             ),
         );
-        sandbox.stub("bin/apt-get", &format!("echo \"$@\" >> '{root}/apt.log'"));
+        sandbox.stub("bin/apt-get", &format!("[ \"$1\" = -s ] || echo \"$@\" >> '{root}/apt.log'"));
         sandbox.stub("lib/apt-helper", &format!("echo '{}' > \"$3\"", KEY.trim_end()));
         assert!(sandbox.run(&["update"]).status.success());
         sandbox
