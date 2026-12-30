@@ -73,7 +73,7 @@ fn pin_changes_version_and_is_idempotent() {
     assert!(!stdout.contains("- nginx"), "{stdout}");
     assert_eq!(
         sandbox.apt_log(),
-        "update\ninstall -y --allow-downgrades git nginx=1.24.*\n"
+        "update\ninstall -y --allow-downgrades nginx=1.24.*\n"
     );
     assert!(sandbox
         .pins()
