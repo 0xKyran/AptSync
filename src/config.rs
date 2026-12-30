@@ -1,19 +1,27 @@
 // src/config.rs
 use crate::error::{AptSyncError, Result};
 use crate::pins::{self, Packages};
+use crate::sources::{Source, Sources};
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+/// Everything declared in the configuration and its imports.
+#[derive(Default)]
+pub struct Config {
+    /// Packages with their pinned version, if they have one.
+    pub packages: Packages,
+    pub sources: Sources,
+}
+
 /// Parses the main config file, handling @import directives recursively.
-/// Returns the packages with their pinned version, if they have one.
-pub fn parse_config_file(path: &Path) -> Result<Packages> {
+pub fn parse_config_file(path: &Path) -> Result<Config> {
     // Initialize the visited set for cycle detection
     parse_config_recursive(path, &mut HashSet::new())
 }
 
 // Helper function to handle recursion and prevent cycles
-fn parse_config_recursive(path: &Path, visited_paths: &mut HashSet<PathBuf>) -> Result<Packages> {
+fn parse_config_recursive(path: &Path, visited_paths: &mut HashSet<PathBuf>) -> Result<Config> {
     // Attempt to get the canonical path early to handle relative paths consistently
     let absolute_path = match path.canonicalize() {
          Ok(p) => p,
@@ -38,7 +46,7 @@ fn parse_config_recursive(path: &Path, visited_paths: &mut HashSet<PathBuf>) -> 
     }
 
     let content = fs::read_to_string(path)?;
-    let mut packages = Packages::new();
+    let mut config = Config::default();
     let base_dir = path.parent().unwrap_or_else(|| Path::new(".")); // Use current dir if path has no parent
 
     for (line_num, line) in content.lines().enumerate() {
@@ -63,9 +71,13 @@ fn parse_config_recursive(path: &Path, visited_paths: &mut HashSet<PathBuf>) -> 
 
             // Recursively parse the imported file
             match parse_config_recursive(&import_path, visited_paths) {
-                Ok(imported_packages) => {
-                    for (name, version) in imported_packages {
-                        add_package(&mut packages, name, version)
+                Ok(imported) => {
+                    for (name, version) in imported.packages {
+                        add_package(&mut config.packages, name, version)
+                            .map_err(|e| at_line(e, path, line_num))?;
+                    }
+                    for (name, source) in imported.sources {
+                        add_source(&mut config.sources, name, source)
                             .map_err(|e| at_line(e, path, line_num))?;
                     }
                 }
@@ -80,6 +92,10 @@ fn parse_config_recursive(path: &Path, visited_paths: &mut HashSet<PathBuf>) -> 
                     )));
                 }
             }
+        } else if line.split_whitespace().next() == Some("@source") {
+            Source::parse(&line["@source".len()..], base_dir)
+                .and_then(|(name, source)| add_source(&mut config.sources, name, source))
+                .map_err(|e| at_line(e, path, line_num))?;
         } else {
             // Basic validation: ensure package name doesn't contain whitespace
             if line.contains(char::is_whitespace) {
@@ -102,17 +118,30 @@ fn parse_config_recursive(path: &Path, visited_paths: &mut HashSet<PathBuf>) -> 
                     line_num,
                 ));
             }
-            add_package(&mut packages, name.to_string(), version.map(str::to_string))
+            add_package(&mut config.packages, name.to_string(), version.map(str::to_string))
                 .map_err(|e| at_line(e, path, line_num))?;
         }
     }
 
     visited_paths.remove(&absolute_path); // Remove after successful parse of this file
-    Ok(packages)
+    Ok(config)
 }
 
 fn at_line(message: String, path: &Path, line_num: usize) -> AptSyncError {
     AptSyncError::Custom(format!("{} in {}:{}", message, path.display(), line_num + 1))
+}
+
+/// Adds a source. Repeating the same source is fine, reusing its name for another one is not.
+fn add_source(sources: &mut Sources, name: String, source: Source) -> std::result::Result<(), String> {
+    match sources.get(&name) {
+        Some(existing) if *existing != source => {
+            Err(format!("Source '{}' is already defined differently", name))
+        }
+        _ => {
+            sources.insert(name, source);
+            Ok(())
+        }
+    }
 }
 
 /// Adds a package. A pin wins over an unpinned entry, two different pins are an error.
