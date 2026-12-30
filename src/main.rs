@@ -4,6 +4,7 @@ mod config;
 mod db;
 mod error;
 mod pins;
+mod sources;
 mod utils; 
 
 use crate::app::AptSync;
