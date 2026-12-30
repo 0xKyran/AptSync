@@ -85,6 +85,7 @@ nginx=1.24.*
 *   Pins are written to `/etc/apt/preferences.d/aptsync.pref`, so `apt upgrade` respects them too. The file is regenerated from your configuration, so do not edit it by hand.
 *   To unpin, remove the `=version` part and run `update`. The package may then be upgraded to the newest available version.
 *   The version must be available from your configured APT repositories. If it is not, `apt-get install` fails and the previous pins are kept.
+*   Dependencies are not pinned automatically. If a package needs an exact version of another one (for example `curl` and `libcurl4t64`), pin both, otherwise `apt-get` may report unmet dependencies.
 *   If a package is listed both with and without a version (for example through an `@import`), the pin wins. Two different versions for the same package are an error.
 
 
