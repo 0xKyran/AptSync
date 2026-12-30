@@ -12,6 +12,7 @@ Keeping track of manually installed packages across different machines or after 
 *   **Simple Configuration:** Uses a plain text file with one package per line and support for comments (`#`).
 *   **Version Pinning:** Pin a package with `package=version`. Pins also hold during a plain `apt upgrade`.
 *   **External Sources:** Declare third-party APT repositories and their signing keys with `@source`.
+*   **Per-machine Configuration:** Share one configuration between machines with `@host` blocks.
 *   **Modular Configuration:** Supports importing other configuration files using `@import ./path/to/file.apt`.
 *   **Baseline Aware:** On the first run, it records your existing manually installed packages as a baseline. These baseline packages won't be removed unless you explicitly add them to your `configuration.apt` and later remove them.
 *   **Syncing:**
@@ -112,18 +113,41 @@ nginx=1.24.*
 For example, to install Docker from its own repository:
 
 ```
-@source docker https://download.docker.com/linux/ubuntu noble stable key=https://download.docker.com/linux/ubuntu/gpg arch=amd64
+@source docker https://download.docker.com/linux/ubuntu {codename} stable key=https://download.docker.com/linux/ubuntu/gpg arch=amd64
 docker-ce
 ```
 
 *   Packages from a source run as root when they are installed. Only add sources you trust.
 *   A signing key is required. It can be an `https://` URL or a local file, relative to the configuration file. It is only trusted for its own source.
 *   A key from a URL is downloaded once, when the source is added or its line changes. If the repository changes its key, delete `/etc/apt/keyrings/aptsync-<name>.*` and run `update` to download it again.
+*   `{codename}` is replaced by the codename of the current release, such as `noble`. On Ubuntu derivatives it is the Ubuntu codename.
 *   For a repository without components, use a suite ending in `/`, such as `./`.
 *   Sources are written to `/etc/apt/sources.list.d/aptsync-<name>.sources`. Files starting with `aptsync-` there are managed by `aptsync`, so do not edit them by hand.
 *   If `apt-get update` reports any error after a source is added or changed, such as a wrong key or suite, the source changes are undone and no packages are touched.
 *   Removing the `@source` line removes the source and its key. Packages installed from it stay, unless you remove those from the configuration too.
 *   If you already added the same repository by hand, remove that entry first. APT refuses the same repository with two different keys.
+
+#### Per-machine configuration
+
+Lines between `@host` and `@end` only apply to the named machines. Everything else is shared.
+
+```
+git
+
+@host laptop
+tlp
+@end
+
+@host desktop workstation
+steam
+@import ./gaming.apt
+@end
+```
+
+*   The name is the host name without its domain (`hostname -s`), and upper or lower case does not matter.
+*   A block can contain packages, pins, `@source` and `@import`. Blocks cannot be nested.
+*   Lines for other machines count as not configured, so renaming a machine can remove packages. `update` warns if there are `@host` blocks but none for this machine.
+*   Use `--host <name>` to use the blocks of another machine, for example `sudo aptsync --dry-run --host laptop update`.
 
 ### 3. First Update (Establish Baseline)
 
@@ -174,6 +198,7 @@ aptsync list --detailed
 
 *   `--help`: Show help information.
 *   `--dry-run`: Show the changes that *would* be made, including what `apt-get` would do according to its own simulation, without changing the system or the database. Exits with an error if apt cannot make the changes. Before a baseline exists, it only reports how many packages would be recorded.
+*   `--host <name>`: Use the `@host` blocks of this machine instead of the current one.
 *   `-y`, `--yes`: Skip the confirmation prompt before installing/removing packages. Use with caution!
 
 ## How it Works (Simplified)
