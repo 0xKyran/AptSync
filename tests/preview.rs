@@ -22,7 +22,7 @@ impl Sandbox {
         sandbox.stub("id", "echo 0");
         sandbox.stub("apt-mark", "echo git");
         sandbox.stub("apt-config", &format!("echo \"DIR='{root}/etc/'\""));
-        sandbox.stub("dpkg-query", "echo 'installed 1.0'");
+        sandbox.stub("dpkg-query", "case $3 in git|vim) echo 'installed 1.0';; *) exit 1;; esac");
         sandbox.stub(
             "apt-get",
             &format!("if [ \"$1\" = -s ]; then\n{simulation}\nelse echo \"$@\" >> '{root}/apt.log'; fi"),
