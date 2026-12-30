@@ -62,6 +62,19 @@ This will:
 *   Create a sample `configuration.apt` file in the current directory if it doesn't exist.
 *   Ensure the database structure exists at `~/.config/aptsync/packages.db`.
 
+#### Starting from an existing system
+
+To fill `configuration.apt` with everything you installed manually, instead of starting with an empty one:
+
+```bash
+aptsync init --from-system
+```
+
+*   An existing `configuration.apt` is never overwritten.
+*   Third-party sources are added as commented-out `@source` lines. They already work on this machine, but other machines need them.
+*   Packages that no source offers, such as a downloaded `.deb`, are listed separately. Other machines cannot install those.
+*   Listed packages are no longer protected as baseline packages after the first sync: if you remove one from the configuration later, `update` removes it from the system.
+
 ### 2. Configure
 
 Edit the `configuration.apt` file and add the packages you want `aptsync` to manage, one per line.

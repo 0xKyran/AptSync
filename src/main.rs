@@ -3,6 +3,7 @@ mod app;
 mod config;
 mod db;
 mod error;
+mod generate;
 mod pins;
 mod preview;
 mod sources;
@@ -39,7 +40,11 @@ enum Commands {
         detailed: bool,
     },
     /// Initialize config file and database structure (no sudo needed)
-    Init,
+    Init {
+        /// Fill the config file with the packages installed on this system
+        #[arg(long)]
+        from_system: bool,
+    },
 }
 
 // --- Main Entry Point ---
@@ -69,7 +74,7 @@ fn main() {
     let command_result = match cli.command {
         Some(Commands::Update) => apt_sync.update(),
         Some(Commands::List { detailed }) => apt_sync.list_packages(detailed),
-        Some(Commands::Init) => apt_sync.init(),
+        Some(Commands::Init { from_system }) => apt_sync.init(from_system),
         None => unreachable!(), // Already handled the None case above
     };
 
