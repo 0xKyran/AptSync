@@ -11,6 +11,7 @@ Keeping track of manually installed packages across different machines or after 
 *   **Declarative:** Define your desired packages in `configuration.apt`.
 *   **Simple Configuration:** Uses a plain text file with one package per line and support for comments (`#`).
 *   **Version Pinning:** Pin a package with `package=version`. Pins also hold during a plain `apt upgrade`.
+*   **External Sources:** Declare third-party APT repositories and their signing keys with `@source`.
 *   **Modular Configuration:** Supports importing other configuration files using `@import ./path/to/file.apt`.
 *   **Baseline Aware:** On the first run, it records your existing manually installed packages as a baseline. These baseline packages won't be removed unless you explicitly add them to your `configuration.apt` and later remove them.
 *   **Syncing:**
@@ -89,6 +90,28 @@ nginx=1.24.*
 *   If a package is listed both with and without a version (for example through an `@import`), the pin wins. Two different versions for the same package are an error.
 
 
+#### External sources
+
+```
+@source <name> <url> <suite> [component...] key=<https URL or path> [arch=<arch,...>]
+```
+
+For example, to install Docker from its own repository:
+
+```
+@source docker https://download.docker.com/linux/ubuntu noble stable key=https://download.docker.com/linux/ubuntu/gpg arch=amd64
+docker-ce
+```
+
+*   Packages from a source run as root when they are installed. Only add sources you trust.
+*   A signing key is required. It can be an `https://` URL or a local file, relative to the configuration file. It is only trusted for its own source.
+*   A key from a URL is downloaded once, when the source is added or its line changes. If the repository changes its key, delete `/etc/apt/keyrings/aptsync-<name>.*` and run `update` to download it again.
+*   For a repository without components, use a suite ending in `/`, such as `./`.
+*   Sources are written to `/etc/apt/sources.list.d/aptsync-<name>.sources`. Files starting with `aptsync-` there are managed by `aptsync`, so do not edit them by hand.
+*   If `apt-get update` reports any error after a source is added or changed, such as a wrong key or suite, the source changes are undone and no packages are touched.
+*   Removing the `@source` line removes the source and its key. Packages installed from it stay, unless you remove those from the configuration too.
+*   If you already added the same repository by hand, remove that entry first. APT refuses the same repository with two different keys.
+
 ### 3. First Update (Establish Baseline)
 
 Run the update command with `sudo`. The *very first time* you run this, it will populate the database with your system's current manually installed packages as the baseline.
@@ -114,6 +137,7 @@ This will:
 *   Propose installing packages from the config that are missing.
 *   Propose removing packages that are manually installed, *not* in the config, and *not* part of the initial baseline.
 *   Prompt for confirmation (unless `-y` is used).
+*   Add, change or remove the sources declared with `@source`.
 *   Write version pins to `/etc/apt/preferences.d/aptsync.pref`.
 *   Execute `apt-get install` and `apt-get remove` as needed.
 *   Update the database to mark configured packages as managed.

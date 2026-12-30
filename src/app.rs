@@ -3,6 +3,7 @@ use crate::config;
 use crate::db::{self, PackageInfo, get_all_tracked_packages, mark_package_installed, remove_package_tracking, is_db_empty, first_run_populate};
 use crate::error::{AptSyncError, Result};
 use crate::pins;
+use crate::sources;
 use crate::utils;
 use std::collections::HashSet;
 use std::fs;
@@ -52,6 +53,8 @@ impl AptSync {
 # vim
 # Pin a version with '=', optionally ending in a wildcard:
 # nginx=1.24.*
+# Add a third-party repository with its signing key:
+# @source docker https://download.docker.com/linux/ubuntu noble stable key=https://download.docker.com/linux/ubuntu/gpg
 # Use @import ./path/to/another.apt to include other files.
 "#;
             fs::write(&config_path, config_content)?;
@@ -150,7 +153,8 @@ impl AptSync {
             )));
         }
         println!("Parsing configuration file '{}'...", config_path.display());
-        let desired = config::parse_config_file(config_path)?;
+        let config = config::parse_config_file(config_path)?;
+        let desired = config.packages;
         let desired_packages: HashSet<String> = desired.keys().cloned().collect();
         println!("Found {} packages listed in configuration.", desired_packages.len());
 
@@ -196,16 +200,29 @@ impl AptSync {
         let new_pins = pins::render(&desired);
         let pins_changed = old_pins != new_pins;
 
+        let source_plan = sources::Plan::new(&config.sources)?;
+
         // --- Display proposed changes ---
         let install_candidates: Vec<_> = desired_packages.difference(&current_manual_packages).collect();
         let no_real_installs = install_candidates.is_empty() && desired_packages.iter().all(|p| current_manual_packages.contains(p));
-        let no_changes = no_real_installs && to_remove_vec.is_empty() && version_changes.is_empty() && !pins_changed;
+        let no_changes = no_real_installs && to_remove_vec.is_empty() && version_changes.is_empty() && !pins_changed && source_plan.is_empty();
 
         if no_changes {
              println!("\nSystem state matches configuration. No changes needed.");
              // Still run apt update below, but skip prompts/actions
         } else {
             println!("\nThe following changes will be made to align with '{}':", config_path.display());
+        }
+
+        // Display source changes
+        if !source_plan.is_empty() {
+            println!("\nPackage sources to change:");
+            for (name, source) in &source_plan.changed {
+                println!("  + {}: {}", name, source.describe());
+            }
+            for name in &source_plan.removed {
+                println!("  - {}", name);
+            }
         }
 
         // Display installs
@@ -270,6 +287,9 @@ impl AptSync {
 
         // Only prompt if there are actual changes to be made
         if !no_changes {
+            if !source_plan.changed.is_empty() {
+                println!("\nWARNING: Packages from added sources run as root when installed. Only add sources you trust.");
+            }
             // Adjust warning message based on actions
             if removals_planned {
                 println!("\nWARNING: This will install and/or REMOVE packages from your system!");
@@ -296,14 +316,28 @@ impl AptSync {
         // --- Apply Changes ---
         let mut errors_occurred = false;
 
-        // 1. Update apt package list first (always run this)
+        // 1. Change the sources, then update the apt package list (always run this)
+        let source_backup = source_plan.apply()?;
         println!("\nUpdating package lists ('apt-get update')...");
-        let update_status = Command::new("apt-get")
-            .args(["update"])
+        let sources_added = !source_plan.changed.is_empty();
+        let mut update = Command::new("apt-get");
+        update.arg("update");
+        if sources_added {
+            // By default apt only warns about a bad signature or an unreachable repository
+            update.args(["-o", "APT::Update::Error-Mode=any"]);
+        }
+        let update_status = update
             .status()
             .map_err(|e| AptSyncError::Custom(format!("Failed to execute 'apt-get update': {}", e)))?;
 
         if !update_status.success() {
+            if sources_added {
+                // A bad source makes every later apt command fail, so do not keep it
+                source_backup.restore()?;
+                return Err(AptSyncError::Custom(
+                    "'apt-get update' failed, so the source changes were undone. No packages were changed.".to_string(),
+                ));
+            }
             eprintln!("Warning: 'apt-get update' failed. Proceeding, but package information may be outdated.");
         }
 

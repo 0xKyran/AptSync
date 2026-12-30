@@ -50,6 +50,23 @@ pub fn get_user_home() -> Result<PathBuf> {
         .ok_or_else(|| AptSyncError::Custom("Could not find home directory".to_string()))
 }
 
+/// Asks apt for one of its configured directories, for example `Dir::Etc::sourceparts`.
+pub fn get_apt_dir(key: &str) -> Result<PathBuf> {
+    let output = Command::new("apt-config")
+        .args(["shell", "DIR", &format!("{}/d", key)])
+        .output()
+        .map_err(|e| AptSyncError::Custom(format!("Failed to execute 'apt-config': {}", e)))?;
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    stdout
+        .trim()
+        .strip_prefix("DIR='")
+        .and_then(|s| s.strip_suffix('\''))
+        .filter(|s| output.status.success() && !s.is_empty())
+        .map(PathBuf::from)
+        .ok_or_else(|| AptSyncError::Custom(format!("Could not determine apt's directory '{}'", key)))
+}
+
 /// Returns the installed version of a package, or None if it is not installed.
 pub fn get_installed_version(name: &str) -> Result<Option<String>> {
     let output = Command::new("dpkg-query")
