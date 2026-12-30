@@ -50,6 +50,20 @@ pub fn get_user_home() -> Result<PathBuf> {
         .ok_or_else(|| AptSyncError::Custom("Could not find home directory".to_string()))
 }
 
+/// Returns the installed version of a package, or None if it is not installed.
+pub fn get_installed_version(name: &str) -> Result<Option<String>> {
+    let output = Command::new("dpkg-query")
+        .args(["-W", "-f=${db:Status-Status} ${Version}\n", name])
+        .output()
+        .map_err(|e| AptSyncError::Custom(format!("Failed to execute 'dpkg-query': {}", e)))?;
+
+    // dpkg-query exits with 1 for unknown packages, which leaves stdout empty.
+    Ok(String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .find_map(|line| line.strip_prefix("installed "))
+        .map(str::to_string))
+}
+
 /// Retrieves the set of packages currently marked as manually installed. Requires sudo context.
 pub fn get_manual_packages() -> Result<HashSet<String>> {
     // Sudo check should happen in the calling function (app::update)

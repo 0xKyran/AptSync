@@ -2,6 +2,7 @@
 use crate::config;
 use crate::db::{self, PackageInfo, get_all_tracked_packages, mark_package_installed, remove_package_tracking, is_db_empty, first_run_populate};
 use crate::error::{AptSyncError, Result};
+use crate::pins;
 use crate::utils;
 use std::collections::HashSet;
 use std::fs;
@@ -49,6 +50,8 @@ impl AptSync {
 # Lines starting with # are comments. Example:
 # git
 # vim
+# Pin a version with '=', optionally ending in a wildcard:
+# nginx=1.24.*
 # Use @import ./path/to/another.apt to include other files.
 "#;
             fs::write(&config_path, config_content)?;
@@ -147,8 +150,8 @@ impl AptSync {
             )));
         }
         println!("Parsing configuration file '{}'...", config_path.display());
-        let desired_packages_vec = config::parse_config_file(config_path)?;
-        let desired_packages: HashSet<String> = desired_packages_vec.into_iter().collect();
+        let desired = config::parse_config_file(config_path)?;
+        let desired_packages: HashSet<String> = desired.keys().cloned().collect();
         println!("Found {} packages listed in configuration.", desired_packages.len());
 
         println!("Loading package status from database...");
@@ -156,7 +159,13 @@ impl AptSync {
         println!("Loaded status for {} packages from database.", db_package_status.len());
 
         // --- Calculate changes ---
-        let to_install_vec: Vec<String> = desired_packages.iter().cloned().collect();
+        let to_install_vec: Vec<String> = desired
+            .iter()
+            .map(|(name, version)| match version {
+                Some(version) => format!("{}={}", name, version),
+                None => name.clone(),
+            })
+            .collect();
         let mut to_remove_vec: Vec<String> = Vec::new();
         for pkg_name in &current_manual_packages {
             if !desired_packages.contains(pkg_name) {
@@ -170,10 +179,27 @@ impl AptSync {
             }
         }
 
+        // Installed packages whose version does not satisfy their pin: (name, installed, pin)
+        let mut version_changes: Vec<(&str, String, &str)> = Vec::new();
+        for (name, version) in &desired {
+            if let Some(pin) = version {
+                if let Some(installed) = utils::get_installed_version(name)? {
+                    if !pins::matches(pin, &installed) {
+                        version_changes.push((name, installed, pin));
+                    }
+                }
+            }
+        }
+
+        let pins_path = pins::preferences_path()?;
+        let old_pins = pins::read(&pins_path)?;
+        let new_pins = pins::render(&desired);
+        let pins_changed = old_pins != new_pins;
+
         // --- Display proposed changes ---
         let install_candidates: Vec<_> = desired_packages.difference(&current_manual_packages).collect();
         let no_real_installs = install_candidates.is_empty() && desired_packages.iter().all(|p| current_manual_packages.contains(p));
-        let no_changes = no_real_installs && to_remove_vec.is_empty();
+        let no_changes = no_real_installs && to_remove_vec.is_empty() && version_changes.is_empty() && !pins_changed;
 
         if no_changes {
              println!("\nSystem state matches configuration. No changes needed.");
@@ -187,7 +213,10 @@ impl AptSync {
             println!("\nPackages to ensure are installed (from config):");
             if !install_candidates.is_empty() {
                  for package in &install_candidates {
-                     println!("  + {}", package);
+                     match &desired[*package] {
+                         Some(version) => println!("  + {} (version {})", package, version),
+                         None => println!("  + {}", package),
+                     }
                  }
             }
             let already_installed_in_config: Vec<_> = desired_packages.intersection(&current_manual_packages).collect();
@@ -206,6 +235,22 @@ impl AptSync {
              }
         }
 
+        // Display version changes
+        if !version_changes.is_empty() {
+            println!("\nPackages to upgrade or downgrade to their pinned version:");
+            for (name, installed, pin) in &version_changes {
+                println!("  ~ {} {} -> {}", name, installed, pin);
+            }
+        }
+        if pins_changed {
+            println!("\nVersion pins in '{}' will be updated.", pins_path.display());
+            for name in pins::pinned_names(&old_pins) {
+                if desired.get(name).is_none_or(|version| version.is_none()) {
+                    println!("  {} will no longer be pinned", name);
+                }
+            }
+        }
+
         // Display removals
         if !to_remove_vec.is_empty() {
             println!("\nPackages to remove (manually installed, not in config, not baseline):");
@@ -221,18 +266,15 @@ impl AptSync {
         }
 
         // --- Confirmation prompt ---
-        // Check if there are actual installs OR removals planned
-        // so check install_candidates for *new* installs.
-        let installs_planned = !install_candidates.is_empty();
         let removals_planned = !to_remove_vec.is_empty();
 
-        // Only prompt if there are actual changes to be made by apt
-        if installs_planned || removals_planned {
+        // Only prompt if there are actual changes to be made
+        if !no_changes {
             // Adjust warning message based on actions
             if removals_planned {
                 println!("\nWARNING: This will install and/or REMOVE packages from your system!");
-            } else { // Only installs planned
-                println!("\nWARNING: This will install packages on your system.");
+            } else {
+                println!("\nWARNING: This will install packages or change their versions on your system.");
             }
 
             if !self.skip_prompt {
@@ -245,12 +287,9 @@ impl AptSync {
                     return Ok(());
                 }
             }
-        } else if no_changes {
+        } else {
              // If no changes, skip apt actions but still run apt update
              println!("\nNo package changes required. Running package list update only.");
-        } else {
-             // This case means only ensuring already installed packages (no new installs, no removals)
-             println!("\nProceeding to ensure configured packages are present (no new installs or removals)...");
         }
 
 
@@ -269,18 +308,31 @@ impl AptSync {
         }
 
         // Only proceed with install/remove if changes were planned
-        if installs_planned || removals_planned || !no_changes { // Added !no_changes to ensure state even if no new installs/removals
+        if !no_changes {
 
-            // 2. Perform installations (ensure desired state)
+            // 2. Write the pins first, so apt resolves dependencies with the new set
+            if pins_changed {
+                pins::write(&pins_path, &new_pins)?;
+            }
+
+            // 3. Perform installations (ensure desired state)
             let mut install_succeeded = true;
             if !to_install_vec.is_empty() { // Run install even if only ensuring existing packages
                 let pkgs_to_install_str: Vec<&str> = to_install_vec.iter().map(|s| s.as_str()).collect();
                 println!("Ensuring packages are installed: {}...", pkgs_to_install_str.join(" "));
-                let install_status = Command::new("apt-get")
-                    .arg("install")
-                    .arg("-y")
-                    .args(&pkgs_to_install_str)
-                    .status()
+                let mut install = Command::new("apt-get");
+                install.args(["install", "-y"]);
+                if !version_changes.is_empty() {
+                    // With -y, apt refuses to downgrade unless told otherwise
+                    install.arg("--allow-downgrades");
+                }
+                let install_result = install.args(&pkgs_to_install_str).status();
+
+                // Nothing was installed, so do not leave the new pins behind
+                if pins_changed && !matches!(&install_result, Ok(status) if status.success()) {
+                    pins::write(&pins_path, &old_pins)?;
+                }
+                let install_status = install_result
                     .map_err(|e| AptSyncError::Custom(format!("Failed to execute 'apt-get install': {}", e)))?;
 
                 if !install_status.success() {
@@ -289,14 +341,13 @@ impl AptSync {
                     install_succeeded = false;
                 }
             } else {
-                // This case shouldn't be reached if installs_planned or removals_planned is true,
-                // unless config is empty AND removals are planned.
+                // The configuration is empty, so only removals or unpinning can be planned.
                 if !removals_planned {
                      println!("\nNo packages specified in configuration to install.");
                 }
             }
 
-            // 3. Perform removals (only if install step didn't have critical errors AND removals are planned)
+            // 4. Perform removals (only if install step didn't have critical errors AND removals are planned)
             let mut remove_succeeded = true;
             if install_succeeded && removals_planned { // Check removals_planned explicitly
                 let pkgs_to_remove_str: Vec<&str> = to_remove_vec.iter().map(|s| s.as_str()).collect();
@@ -315,7 +366,7 @@ impl AptSync {
                 }
             }
 
-            // 4. Update Database State (only if corresponding apt command succeeded)
+            // 5. Update Database State (only if corresponding apt command succeeded)
             println!("\nUpdating database state...");
             if install_succeeded {
                 for pkg_name in &desired_packages {
