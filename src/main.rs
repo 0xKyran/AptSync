@@ -28,7 +28,7 @@ struct Cli {
     #[arg(short = 'y', long)]
     yes: bool,
 
-    /// Use the @host blocks of this machine instead of the current one
+    /// Use the host= imports of this machine instead of the current one
     #[arg(long, value_name = "NAME")]
     host: Option<String>,
 }
