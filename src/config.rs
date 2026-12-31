@@ -1,6 +1,7 @@
 // src/config.rs
 use crate::error::{AptSyncError, Result};
-use crate::pins::{self, Packages};
+use crate::debconf::{self, Answers};
+use crate::package::{Package, Packages};
 use crate::sources::{Source, Sources};
 use crate::utils;
 use std::collections::{BTreeSet, HashSet};
@@ -10,18 +11,102 @@ use std::path::{Path, PathBuf};
 /// Everything declared in the configuration and its imports.
 #[derive(Default)]
 pub struct Config {
-    /// Packages with their pinned version, if they have one.
     pub packages: Packages,
+    /// Packages that must not be installed, written as `!name`.
+    pub excluded: BTreeSet<String>,
+    /// Answers to installation questions, from `@debconf`.
+    pub answers: Answers,
+    /// `@strict`: also remove undeclared packages that were there before aptsync.
+    pub strict: bool,
+    /// `@autoremove`: remove dependencies that nothing needs any more.
+    pub autoremove: bool,
     pub sources: Sources,
     /// Every machine named by a `host=` option, whether it is this one or not.
     pub hosts: BTreeSet<String>,
+}
+
+impl Config {
+    /// Adds a line that is not an `@import` or `@source`.
+    fn add_line(&mut self, line: &str) -> std::result::Result<(), String> {
+        let (word, args) = line.split_once(char::is_whitespace).unwrap_or((line, ""));
+        match word {
+            "@strict" | "@autoremove" if !args.is_empty() => Err(format!("{} takes no options", word)),
+            "@strict" => {
+                self.strict = true;
+                Ok(())
+            }
+            "@autoremove" => {
+                self.autoremove = true;
+                Ok(())
+            }
+            "@debconf" => {
+                let (key, answer) = debconf::parse(args)?;
+                self.add_answer(key, answer)
+            }
+            _ if word.starts_with('@') => Err(format!("Unknown directive '{}'", word)),
+            _ => match line.strip_prefix('!') {
+                Some(name) if name.is_empty() || name.contains(|c: char| c == '=' || c.is_whitespace()) => {
+                    Err(format!("Invalid exclusion '{}', expected '!package'", line))
+                }
+                Some(name) => {
+                    self.excluded.insert(name.to_string());
+                    Ok(())
+                }
+                None => {
+                    let (name, package) = Package::parse(line)?;
+                    self.add_package(name, package)
+                }
+            },
+        }
+    }
+
+    fn add_package(&mut self, name: String, package: Package) -> std::result::Result<(), String> {
+        self.packages.entry(name.clone()).or_default().merge(&name, package)
+    }
+
+    fn add_answer(&mut self, key: (String, String), answer: (String, String)) -> std::result::Result<(), String> {
+        match self.answers.get(&key) {
+            Some(existing) if *existing != answer => {
+                Err(format!("Conflicting @debconf answers for '{}'", key.1))
+            }
+            _ => {
+                self.answers.insert(key, answer);
+                Ok(())
+            }
+        }
+    }
+
+    /// Adds everything from an imported file.
+    fn merge(&mut self, imported: Config) -> std::result::Result<(), String> {
+        for (name, package) in imported.packages {
+            self.add_package(name, package)?;
+        }
+        for (name, source) in imported.sources {
+            add_source(&mut self.sources, name, source)?;
+        }
+        for (key, answer) in imported.answers {
+            self.add_answer(key, answer)?;
+        }
+        self.excluded.extend(imported.excluded);
+        self.hosts.extend(imported.hosts);
+        self.strict |= imported.strict;
+        self.autoremove |= imported.autoremove;
+        Ok(())
+    }
 }
 
 /// Parses the main config file, handling @import directives recursively.
 /// Imports limited to machines other than `host` are skipped.
 pub fn parse_config_file(path: &Path, host: &str) -> Result<Config> {
     // Initialize the visited set for cycle detection
-    parse_config_recursive(path, host, &mut HashSet::new())
+    let config = parse_config_recursive(path, host, &mut HashSet::new())?;
+    // Checked at the end, because the two can come from different files
+    if let Some(name) = config.excluded.iter().find(|name| config.packages.contains_key(*name)) {
+        return Err(AptSyncError::Custom(format!(
+            "Package '{}' is both listed and excluded with '!{}'", name, name
+        )));
+    }
+    Ok(config)
 }
 
 // Helper function to handle recursion and prevent cycles
@@ -74,17 +159,7 @@ fn parse_config_recursive(path: &Path, host: &str, visited_paths: &mut HashSet<P
 
             // Recursively parse the imported file
             match parse_config_recursive(&import_path, host, visited_paths) {
-                Ok(imported) => {
-                    config.hosts.extend(imported.hosts);
-                    for (name, version) in imported.packages {
-                        add_package(&mut config.packages, name, version)
-                            .map_err(|e| at_line(e, path, line_num))?;
-                    }
-                    for (name, source) in imported.sources {
-                        add_source(&mut config.sources, name, source)
-                            .map_err(|e| at_line(e, path, line_num))?;
-                    }
-                }
+                Ok(imported) => config.merge(imported).map_err(|e| at_line(e, path, line_num))?,
                 Err(e) => {
                     visited_paths.remove(&absolute_path); // Clean up before propagating error
                     // Add context to the error message
@@ -102,29 +177,7 @@ fn parse_config_recursive(path: &Path, host: &str, visited_paths: &mut HashSet<P
                 .and_then(|(name, source)| add_source(&mut config.sources, name, source))
                 .map_err(|e| at_line(e, path, line_num))?;
         } else {
-            // Basic validation: ensure package name doesn't contain whitespace
-            if line.contains(char::is_whitespace) {
-                visited_paths.remove(&absolute_path); // Clean up before returning error
-                return Err(AptSyncError::Custom(format!(
-                    "Invalid package name '{}' (contains whitespace) in {}:{}",
-                    line,
-                    path.display(),
-                    line_num + 1
-                )));
-            }
-            let (name, version) = match line.split_once('=') {
-                Some((name, version)) => (name, Some(version)),
-                None => (line, None),
-            };
-            if name.is_empty() || version.is_some_and(|v| !pins::is_valid_version(v)) {
-                return Err(at_line(
-                    format!("Invalid version pin '{}', expected 'package=1.2.3-1' or 'package=1.2.*'", line),
-                    path,
-                    line_num,
-                ));
-            }
-            add_package(&mut config.packages, name.to_string(), version.map(str::to_string))
-                .map_err(|e| at_line(e, path, line_num))?;
+            config.add_line(line).map_err(|e| at_line(e, path, line_num))?;
         }
     }
 
@@ -180,25 +233,6 @@ fn add_source(sources: &mut Sources, name: String, source: Source) -> std::resul
             sources.insert(name, source);
             Ok(())
         }
-    }
-}
-
-/// Adds a package. A pin wins over an unpinned entry, two different pins are an error.
-fn add_package(
-    packages: &mut Packages,
-    name: String,
-    version: Option<String>,
-) -> std::result::Result<(), String> {
-    let current = packages.entry(name.clone()).or_default();
-    match (current.as_deref(), version) {
-        (Some(old), Some(new)) if old != new => {
-            Err(format!("Conflicting versions for '{}': '{}' and '{}'", name, old, new))
-        }
-        (_, Some(new)) => {
-            *current = Some(new);
-            Ok(())
-        }
-        (_, None) => Ok(()),
     }
 }
 
