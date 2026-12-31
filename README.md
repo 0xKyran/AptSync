@@ -12,6 +12,9 @@ Keeping track of manually installed packages across different machines or after 
 *   **Simple Configuration:** Uses a plain text file with one package per line and support for comments (`#`).
 *   **Version Pinning:** Pin a package with `package=version`. Pins also hold during a plain `apt upgrade`.
 *   **External Sources:** Declare third-party APT repositories and their signing keys with `@source`.
+*   **Strict Mode:** Make the configuration describe the whole machine with `@strict`, and see what is missing from it with `aptsync status`.
+*   **Exclusions:** Keep a package off the system with `!package`.
+*   **Lockfile:** Record exact versions with `aptsync lock`, for the same versions on other machines.
 *   **Per-machine Configuration:** Share one configuration between machines with `@import ./laptop.apt host=laptop`.
 *   **Modular Configuration:** Supports importing other configuration files using `@import ./path/to/file.apt`.
 *   **Baseline Aware:** On the first run, it records your existing manually installed packages as a baseline. These baseline packages won't be removed unless you explicitly add them to your `configuration.apt` and later remove them.
@@ -19,7 +22,7 @@ Keeping track of manually installed packages across different machines or after 
     *   Installs packages listed in the configuration that aren't currently installed.
     *   Removes packages that were manually installed *after* the initial baseline was established and are *not* listed in the configuration.
 *   **Tracking:** Uses a local SQLite database (`~/.config/aptsync/packages.db`) to distinguish baseline packages from those actively managed by the configuration.
-*   **Commands:** `init`, `update`, `list`.
+*   **Commands:** `init`, `update`, `status`, `lock`, `list`.
 *   **Safety:** Includes `--dry-run` to preview changes and prompts for confirmation before modifying the system (can be skipped with `-y`/`--yes`).
 
 ## Installation
@@ -104,6 +107,52 @@ nginx=1.24.*
 *   If a package is listed both with and without a version (for example through an `@import`), the pin wins. Two different versions for the same package are an error.
 
 
+#### Package options
+
+```
+# Do not install the recommended packages along with it
+texlive recommends=no
+
+# Take it from another release that is in your sources
+nginx from=noble-backports
+```
+
+*   `recommends=yes|no` overrides apt's default. It only matters when the package is installed or changes version.
+*   `from=<release>` uses the release name as it appears in your sources. A release includes its updates, so `noble` also covers `noble-updates` and `noble-security`. It cannot be combined with a version.
+*   Removing `from=` leaves the package at its current version.
+
+#### Exclusions
+
+```
+!snapd
+```
+
+An excluded package is removed if it is installed, even as a dependency, and apt is told never to install it. Packages that depend on it go too, which `update` shows before you confirm. A package cannot be both listed and excluded, also not through an `@import`.
+
+#### Strict mode and cleanup
+
+```
+@strict
+@autoremove
+```
+
+*   By default, packages that were there before `aptsync` stay, even if they are not in the configuration. `aptsync status` lists them.
+*   `@strict` removes those as well, so the configuration describes everything you installed. Start from `aptsync init --from-system`, and check `sudo aptsync --dry-run update` before the first sync.
+*   `@strict` never removes undeclared packages the system needs: essential and important packages, the kernel and the bootloader. It lists them instead.
+*   Undeclared packages that a kept package depends on are never removed. `update` marks them as automatically installed instead.
+*   `@autoremove` also removes dependencies that nothing needs any more. Be careful when you remove a metapackage such as `ubuntu-desktop`: everything it pulled in may then count as unused.
+
+#### Answers to installation questions
+
+```
+@debconf ttf-mscorefonts-installer msttcorefonts/accepted-mscorefonts-eula select true
+ttf-mscorefonts-installer
+```
+
+*   The format is `@debconf <package> <question> <boolean|select|multiselect|string> <value>`. After installing a package once, `sudo debconf-show <package>` lists its questions.
+*   Answers are only used while the package is not installed yet. Use `sudo dpkg-reconfigure <package>` to change them later.
+*   Passwords are not supported, because the configuration is a plain text file.
+
 #### External sources
 
 ```
@@ -172,7 +221,29 @@ This will:
 *   Execute `apt-get install` and `apt-get remove` for the packages that differ. Installed packages that already match your configuration are not upgraded, use `apt upgrade` for that.
 *   Update the database to mark configured packages as managed.
 
-### 5. List Managed Packages
+### 5. Check the Status
+
+```bash
+aptsync status
+```
+
+This shows how the system differs from the configuration, including undeclared packages, without changing anything. It does not need `sudo`.
+
+### 6. Lock Versions
+
+```bash
+aptsync lock
+```
+
+This writes the installed version of every configured package to `configuration.lock`. Keep it next to `configuration.apt`, for example in the same Git repository. On other machines, `update` then installs those versions and upgrades older ones to them.
+
+*   To move to newer versions, run `sudo apt upgrade` and then `aptsync lock`.
+*   A package that is newer than its locked version is reported, but never downgraded, because that could undo a security update.
+*   Only the configured packages are locked, not their dependencies.
+*   A lockfile only applies to the release it was made on.
+*   Repositories drop old versions, and Ubuntu's update pockets do so quickly. If a locked version is gone, installing it fails. Lock again on an up-to-date machine, or remove that line.
+
+### 7. List Managed Packages
 
 To see which packages `aptsync` considers actively managed (i.e., were present in the config during the last successful sync):
 

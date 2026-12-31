@@ -2,9 +2,13 @@
 mod app;
 mod config;
 mod db;
+mod debconf;
 mod error;
 mod generate;
+mod lock;
+mod package;
 mod pins;
+mod plan;
 mod preview;
 mod sources;
 mod utils; 
@@ -37,6 +41,10 @@ struct Cli {
 enum Commands {
     /// Update system packages based on configuration.apt
     Update,
+    /// Show how this system differs from configuration.apt (no sudo needed)
+    Status,
+    /// Record the installed versions in configuration.lock (no sudo needed)
+    Lock,
     /// List packages installed and managed by aptsync
     List {
         /// Show all details including installation date
@@ -77,6 +85,8 @@ fn main() {
     // Execute the chosen command (logic is now in app methods)
     let command_result = match cli.command {
         Some(Commands::Update) => apt_sync.update(),
+        Some(Commands::Status) => apt_sync.status(),
+        Some(Commands::Lock) => apt_sync.lock(),
         Some(Commands::List { detailed }) => apt_sync.list_packages(detailed),
         Some(Commands::Init { from_system }) => apt_sync.init(from_system),
         None => unreachable!(), // Already handled the None case above

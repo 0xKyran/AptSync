@@ -110,6 +110,98 @@ pub fn get_installed_version(name: &str) -> Result<Option<String>> {
         .map(str::to_string))
 }
 
+/// Returns the versions that the sources offer for a package, each with its suite.
+pub fn get_offers(name: &str) -> Result<Vec<(String, String)>> {
+    let output = Command::new("apt-cache")
+        .args(["madison", name])
+        .output()
+        .map_err(|e| AptSyncError::Custom(format!("Failed to execute 'apt-cache madison': {}", e)))?;
+
+    // Lines look like: name | version | http://host/path suite/component arch Packages
+    Ok(String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.split('|').map(str::trim);
+            let version = fields.nth(1)?;
+            let suite = fields.next()?.split_whitespace().nth(1)?;
+            let suite = suite.rsplit_once('/').map_or(suite, |(suite, _)| suite);
+            Some((version.to_string(), suite.to_string()))
+        })
+        .collect())
+}
+
+/// Returns the installed packages that these installed packages need, directly or indirectly.
+/// Includes every alternative that is installed, so it rather contains too much than too little.
+pub fn get_dependencies(names: &[&str]) -> Result<HashSet<String>> {
+    if names.is_empty() {
+        return Ok(HashSet::new());
+    }
+    let output = Command::new("apt-cache")
+        .args(["depends", "--recurse", "--installed", "--no-recommends", "--no-suggests"])
+        .args(["--no-conflicts", "--no-breaks", "--no-replaces", "--no-enhances"])
+        .args(names)
+        .output()
+        .map_err(|e| AptSyncError::Custom(format!("Failed to execute 'apt-cache depends': {}", e)))?;
+    if !output.status.success() {
+        return Err(AptSyncError::Custom(format!(
+            "'apt-cache depends' failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        )));
+    }
+    // Lines are a package, ' |Depends: package' or a package that provides the one above
+    Ok(String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter_map(|line| line.rsplit(' ').next())
+        .map(|name| name.split(':').next().unwrap_or(name).to_string())
+        .collect())
+}
+
+/// Whether version `a` is older than version `b`, by Debian's rules.
+pub fn is_older(a: &str, b: &str) -> Result<bool> {
+    let status = Command::new("dpkg")
+        .args(["--compare-versions", a, "lt", b])
+        .status()
+        .map_err(|e| AptSyncError::Custom(format!("Failed to execute 'dpkg': {}", e)))?;
+    Ok(status.success())
+}
+
+/// Returns which of these packages the system needs to work or boot.
+pub fn get_system_packages(names: &[String]) -> Result<HashSet<String>> {
+    if names.is_empty() {
+        return Ok(HashSet::new());
+    }
+    let output = Command::new("dpkg-query")
+        .args(["-W", "-f=${Package}|${Essential}|${Protected}|${Priority}|${Section}\n"])
+        .args(names)
+        .output()
+        .map_err(|e| AptSyncError::Custom(format!("Failed to execute 'dpkg-query': {}", e)))?;
+    if !output.status.success() {
+        return Err(AptSyncError::Custom(format!(
+            "'dpkg-query' failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        )));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter(|line| is_system_package(line))
+        .filter_map(|line| line.split('|').next())
+        .map(str::to_string)
+        .collect())
+}
+
+fn is_system_package(line: &str) -> bool {
+    let fields: Vec<&str> = line.split('|').collect();
+    let [name, essential, protected, priority, section] = fields[..] else {
+        return true; // Unexpected output, so rather keep the package
+    };
+    // dpkg does not know that the kernel and bootloader are essential
+    let boots = section.rsplit('/').next() == Some("kernel")
+        || ["linux-image", "grub", "shim", "systemd-boot"]
+            .iter()
+            .any(|prefix| name.starts_with(prefix));
+    essential == "yes" || protected == "yes" || ["required", "important"].contains(&priority) || boots
+}
+
 /// Retrieves the set of packages currently marked as manually installed. Requires sudo context.
 pub fn get_manual_packages() -> Result<HashSet<String>> {
     // Sudo check should happen in the calling function (app::update)
@@ -142,6 +234,21 @@ pub fn get_manual_packages() -> Result<HashSet<String>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recognizes_system_packages() {
+        for needed in [
+            "bash|yes|no|required|shells",
+            "init|no|yes|optional|metapackages",
+            "udev|no|no|important|admin",
+            "linux-generic|no|no|optional|kernel",
+            "x|no|no|optional|universe/kernel",
+            "grub-pc|no|no|optional|admin",
+        ] {
+            assert!(is_system_package(needed), "{needed}");
+        }
+        assert!(!is_system_package("vim||no|optional|editors"));
+    }
 
     #[test]
     fn finds_the_first_os_release_field_that_is_set() {

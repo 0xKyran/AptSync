@@ -1,11 +1,14 @@
 // src/preview.rs
 //! Asks apt what a sync would really do, using its simulation mode.
 use crate::error::{AptSyncError, Result};
+use crate::plan::Install;
 use std::env;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{self, Command};
+
+const MAX_PROBLEM_LINES: usize = 25;
 
 /// One package apt would change. `old` is None for a new package, `new` is None for a removal.
 #[derive(Debug, PartialEq)]
@@ -71,12 +74,17 @@ pub fn simulate(args: &[&str], pins: Option<&StagedPins>) -> Result<Outcome> {
     if output.status.success() {
         return Ok(Ok(stdout.lines().filter_map(parse_change).collect()));
     }
-    // apt explains dependency problems on stdout and the error itself on stderr
+    // The error itself is on stderr, and apt can explain dependency problems at length on stdout
     let details = stdout
         .find("The following packages have unmet dependencies")
         .map_or("", |start| &stdout[start..]);
     let stderr = String::from_utf8_lossy(&output.stderr);
-    Ok(Err(format!("{}{}", details, stderr).trim_end().to_string()))
+    let lines: Vec<&str> = stderr.lines().chain(details.lines()).collect();
+    let mut problem = lines[..lines.len().min(MAX_PROBLEM_LINES)].join("\n");
+    if lines.len() > MAX_PROBLEM_LINES {
+        problem.push_str(&format!("\n... ({} more lines)", lines.len() - MAX_PROBLEM_LINES));
+    }
+    Ok(Err(problem))
 }
 
 /// Parses `Inst name [old] (new origin [arch])` and `Remv name [old]`.
@@ -99,22 +107,48 @@ fn parse_change(line: &str) -> Option<Change> {
     Some(Change { name, old, new })
 }
 
-/// Arguments for the `apt-get install` of a sync, shared with its simulation.
-pub fn install_args(packages: &[String], allow_downgrades: bool) -> Vec<&str> {
+/// Arguments for an `apt-get install` of a sync, shared with its simulation.
+pub fn install_args<'a>(packages: &[&'a Install], recommends: Option<bool>) -> Vec<&'a str> {
     let mut args = vec!["install", "-y"];
-    if allow_downgrades {
+    if packages.iter().any(|package| package.installed.is_some()) {
         // With -y, apt refuses to downgrade unless told otherwise
         args.push("--allow-downgrades");
     }
+    match recommends {
+        Some(true) => args.push("--install-recommends"),
+        Some(false) => args.push("--no-install-recommends"),
+        None => {}
+    }
+    args.extend(packages.iter().map(|package| package.argument.as_str()));
+    args
+}
+
+/// Arguments for the `apt-get` that removes packages, shared with its simulation.
+/// With `autoremove`, unused dependencies are removed too, even if `packages` is empty.
+pub fn remove_args(packages: &[String], autoremove: bool) -> Vec<&str> {
+    let mut args = match (packages.is_empty(), autoremove) {
+        (true, _) => vec!["autoremove", "-y"],
+        (false, true) => vec!["remove", "-y", "--autoremove"],
+        (false, false) => vec!["remove", "-y"],
+    };
     args.extend(packages.iter().map(String::as_str));
     args
 }
 
-/// Arguments for the `apt-get remove` of a sync, shared with its simulation.
-pub fn remove_args(packages: &[String]) -> Vec<&str> {
-    let mut args = vec!["remove", "-y"];
-    args.extend(packages.iter().map(String::as_str));
-    args
+/// Dependencies that nothing needs once `removals` are gone.
+/// Empty if apt cannot remove them, the simulation of the sync itself reports why.
+pub fn unused_dependencies(removals: &[String], pins: Option<&StagedPins>) -> Result<Vec<String>> {
+    let removed = |args: &[&str]| -> Result<Vec<String>> {
+        let changes = simulate(args, pins)?.unwrap_or_default();
+        Ok(changes.into_iter().filter(|c| c.new.is_none()).map(|c| c.name).collect())
+    };
+    let mut unused = removed(&remove_args(removals, true))?;
+    if !removals.is_empty() {
+        // These go because they depend on a removed package, not because they are unused
+        let dependents = removed(&remove_args(removals, false))?;
+        unused.retain(|name| !dependents.contains(name));
+    }
+    Ok(unused)
 }
 
 #[cfg(test)]

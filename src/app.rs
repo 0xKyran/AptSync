@@ -1,17 +1,23 @@
 // src/app.rs
-use crate::config;
+use crate::config::{self, Config};
 use crate::db::{self, PackageInfo, get_all_tracked_packages, mark_package_installed, remove_package_tracking, is_db_empty, first_run_populate};
+use crate::debconf;
 use crate::error::{AptSyncError, Result};
 use crate::generate;
+use crate::lock::Lock;
 use crate::pins;
+use crate::plan::Plan;
 use crate::preview::{self, Change, StagedPins};
 use crate::sources;
 use crate::utils;
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+
+const CONFIG_FILE: &str = "configuration.apt";
+const LOCK_FILE: &str = "configuration.lock";
 
 /// Main application structure holding state and logic.
 pub struct AptSync {
@@ -66,6 +72,8 @@ impl AptSync {
 # vim
 # Pin a version with '=', optionally ending in a wildcard:
 # nginx=1.24.*
+# Never install a package, not even as a dependency:
+# !snapd
 # Add a third-party repository with its signing key:
 # @source docker https://download.docker.com/linux/ubuntu {codename} stable key=https://download.docker.com/linux/ubuntu/gpg
 # Use @import ./path/to/another.apt to include other files.
@@ -137,6 +145,104 @@ impl AptSync {
         Ok(())
     }
 
+    /// Reads the configuration for this machine.
+    fn load_config(&self) -> Result<Config> {
+        let config_path = Path::new(CONFIG_FILE);
+        if !config_path.exists() {
+            return Err(AptSyncError::Custom(format!(
+                "Configuration file '{}' not found.", config_path.display()
+            )));
+        }
+        println!("Parsing configuration file '{}'...", config_path.display());
+        let host = match &self.host {
+            Some(host) => host.clone(),
+            None => utils::get_hostname()?,
+        };
+        let config = config::parse_config_file(config_path, &host)?;
+        if config.hosts.contains(&host.to_lowercase()) {
+            println!("Including the imports for host '{}'.", host);
+        } else if !config.hosts.is_empty() {
+            let hosts: Vec<&str> = config.hosts.iter().map(String::as_str).collect();
+            println!("Warning: no host= import applies to this machine ('{}'). Known hosts: {}", host, hosts.join(", "));
+        }
+        println!("Found {} packages listed in configuration.", config.packages.len());
+        Ok(config)
+    }
+
+    /// Reads the lockfile, if there is one for this release.
+    fn load_lock(&self) -> Result<Option<Lock>> {
+        let lock = Lock::read(Path::new(LOCK_FILE))?;
+        let release = current_release();
+        Ok(lock.filter(|lock| {
+            let applies = lock.release == release;
+            if !applies {
+                println!("Warning: ignoring '{}', it is for release '{}' and this is '{}'.", LOCK_FILE, lock.release, release);
+            }
+            applies
+        }))
+    }
+
+    /// Records the installed versions of the configured packages.
+    pub fn lock(&self) -> Result<()> {
+        let config = self.load_config()?;
+        let mut lock = Lock { release: current_release(), ..Lock::default() };
+        for name in config.packages.keys() {
+            match utils::get_installed_version(name)? {
+                Some(version) => {
+                    lock.versions.insert(name.clone(), version);
+                }
+                None => println!("Warning: '{}' is not installed, so it is not locked. Run 'sudo aptsync update' first.", name),
+            }
+        }
+        // Another machine may use packages that are not configured for this one
+        if !config.hosts.is_empty() {
+            if let Some(old) = Lock::read(Path::new(LOCK_FILE))?.filter(|old| old.release == lock.release) {
+                for (name, version) in old.versions {
+                    lock.versions.entry(name).or_insert(version);
+                }
+            }
+        }
+        if self.dry_run {
+            println!("\n-- Dry run enabled. '{}' would contain: --\n{}", LOCK_FILE, lock.render());
+        } else {
+            fs::write(LOCK_FILE, lock.render())?;
+            println!("Locked {} packages in '{}'.", lock.versions.len(), LOCK_FILE);
+        }
+        Ok(())
+    }
+
+    /// Reports how the system differs from the configuration.
+    pub fn status(&self) -> Result<()> {
+        let config = self.load_config()?;
+        let lock = self.load_lock()?;
+        let manual = utils::get_manual_packages()?;
+        let tracked = if self.db_path.exists() && !is_db_empty(&self.db_path)? {
+            get_all_tracked_packages(&self.db_path)?
+        } else {
+            println!("No baseline has been established yet, the first 'sudo aptsync update' does that.");
+            manual.iter().map(|name| (name.clone(), false)).collect()
+        };
+        let plan = Plan::new(&config, &manual, &tracked, lock.as_ref())?;
+        let unused = unused_dependencies(&config, &plan, None)?;
+        let source_plan = sources::Plan::new(&config.sources)?;
+        let pins_changed = pins::read(&pins::preferences_path()?)? != pins::render(&config.packages, &config.excluded);
+
+        show_sources(&source_plan);
+        show_plan(&config, &plan, &unused);
+        if !plan.baseline.is_empty() {
+            println!("\nInstalled but not in the configuration (kept, they were there before aptsync):");
+            for name in &plan.baseline {
+                println!("  ? {}", name);
+            }
+            println!("  Add these to the configuration, or use @strict to remove them.");
+        }
+        if plan.is_empty() && unused.is_empty() && source_plan.is_empty() && !pins_changed {
+            println!("\nSystem state matches configuration. No changes needed.");
+        } else {
+            println!("\nRun 'sudo aptsync update' to apply the configuration.");
+        }
+        Ok(())
+    }
 
     pub fn update(&self) -> Result<()> {
         utils::check_sudo()?;
@@ -160,211 +266,54 @@ impl AptSync {
             return Ok(());
         }
 
-        // --- Get current system state, desired state, and DB state ---
-        println!("Checking current manually installed packages ('apt-mark showmanual')...");
-        let current_manual_packages = utils::get_manual_packages()?;
-        println!("Found {} manually installed packages.", current_manual_packages.len());
-
-        let config_path = Path::new("configuration.apt");
-        if !config_path.exists() {
-            return Err(AptSyncError::Custom(format!(
-                "Configuration file '{}' not found.", config_path.display()
-            )));
-        }
-        println!("Parsing configuration file '{}'...", config_path.display());
-        let host = match &self.host {
-            Some(host) => host.clone(),
-            None => utils::get_hostname()?,
-        };
-        let config = config::parse_config_file(config_path, &host)?;
-        if config.hosts.contains(&host.to_lowercase()) {
-            println!("Including the imports for host '{}'.", host);
-        } else if !config.hosts.is_empty() {
-            let hosts: Vec<&str> = config.hosts.iter().map(String::as_str).collect();
-            println!("Warning: no host= import applies to this machine ('{}'). Known hosts: {}", host, hosts.join(", "));
-        }
-        let desired = config.packages;
-        let desired_packages: HashSet<String> = desired.keys().cloned().collect();
-        println!("Found {} packages listed in configuration.", desired_packages.len());
-
-        println!("Loading package status from database...");
-        let db_package_status = get_all_tracked_packages(&self.db_path)?;
-        println!("Loaded status for {} packages from database.", db_package_status.len());
-
-        // --- Calculate changes ---
-        let mut to_remove_vec: Vec<String> = Vec::new();
-        for pkg_name in &current_manual_packages {
-            if !desired_packages.contains(pkg_name) {
-                match db_package_status.get(pkg_name) {
-                    Some(true) | None => { // Managed (true) or Unknown (None) -> remove
-                        to_remove_vec.push(pkg_name.clone());
-                    }
-                    Some(false) => { // Baseline (false) -> ignore
-                    }
-                }
-            }
-        }
-
-        let install_candidates: Vec<&String> = desired
-            .keys()
-            .filter(|name| !current_manual_packages.contains(*name))
-            .collect();
-
-        // Only packages that differ from the configuration are passed to apt,
-        // because 'apt-get install' upgrades every installed package it is given.
-        let mut to_install_vec: Vec<String> = Vec::new();
-        // Already there as a dependency, so these only need to be marked as manually installed
-        let mut to_mark_vec: Vec<&str> = Vec::new();
-        // Installed packages whose version does not satisfy their pin: (name, installed, pin)
-        let mut version_changes: Vec<(&str, String, &str)> = Vec::new();
-        for (name, version) in &desired {
-            let is_manual = current_manual_packages.contains(name);
-            if is_manual && version.is_none() {
-                continue;
-            }
-            let installed = utils::get_installed_version(name)?;
-            match (installed, version) {
-                (Some(installed), Some(pin)) if !pins::matches(pin, &installed) => {
-                    to_install_vec.push(format!("{}={}", name, pin));
-                    version_changes.push((name, installed, pin));
-                }
-                (Some(_), _) if is_manual => {}
-                (Some(_), _) => to_mark_vec.push(name),
-                (None, Some(pin)) => to_install_vec.push(format!("{}={}", name, pin)),
-                (None, None) => to_install_vec.push(name.clone()),
-            }
-        }
-
-        let pins_path = pins::preferences_path()?;
-        let old_pins = pins::read(&pins_path)?;
-        let new_pins = pins::render(&desired);
-        let pins_changed = old_pins != new_pins;
-
+        // --- Compare the system with the configuration ---
+        let config = self.load_config()?;
+        let lock = self.load_lock()?;
+        println!("Checking installed packages...");
+        let manual = utils::get_manual_packages()?;
+        let tracked = get_all_tracked_packages(&self.db_path)?;
+        let plan = Plan::new(&config, &manual, &tracked, lock.as_ref())?;
         let source_plan = sources::Plan::new(&config.sources)?;
 
-        // --- Display proposed changes ---
-        let no_changes = install_candidates.is_empty() && to_remove_vec.is_empty() && version_changes.is_empty() && !pins_changed && source_plan.is_empty();
-
-        if no_changes {
-             println!("\nSystem state matches configuration. No changes needed.");
-             // Still run apt update below, but skip prompts/actions
+        let pins_path = pins::preferences_path()?;
+        let pins = PinChange {
+            old: pins::read(&pins_path)?,
+            new: pins::render(&config.packages, &config.excluded),
+            path: pins_path,
+        };
+        let staged_pins = if pins.is_needed() {
+            Some(StagedPins::new(&pins.path, &pins.new)?)
         } else {
-            println!("\nThe following changes will be made to align with '{}':", config_path.display());
-        }
+            None
+        };
+        let unused = unused_dependencies(&config, &plan, staged_pins.as_ref())?;
+        let no_changes = plan.is_empty() && unused.is_empty() && !pins.is_needed() && source_plan.is_empty();
 
-        // Display source changes
-        if !source_plan.is_empty() {
-            println!("\nPackage sources to change:");
-            for (name, source) in &source_plan.changed {
-                println!("  + {}: {}", name, source.describe());
-            }
-            for name in &source_plan.removed {
-                println!("  - {}", name);
-            }
+        // --- Display proposed changes ---
+        if no_changes {
+            println!("\nSystem state matches configuration. No changes needed.");
+            // Still run apt update below, but skip prompts/actions
+        } else {
+            println!("\nThe following changes will be made to align with '{}':", CONFIG_FILE);
         }
-
-        // Display installs
-        if !install_candidates.is_empty() {
-            println!("\nPackages to install (from config):");
-            for package in &install_candidates {
-                if to_mark_vec.contains(&package.as_str()) {
-                    println!("  + {} (already installed, will be marked as manually installed)", package);
-                    continue;
-                }
-                match &desired[*package] {
-                    Some(version) => println!("  + {} (version {})", package, version),
-                    None => println!("  + {}", package),
-                }
+        show_sources(&source_plan);
+        show_plan(&config, &plan, &unused);
+        pins.show();
+        let answers = self.pending_answers(&config, &plan)?;
+        if !answers.is_empty() {
+            println!("\nAnswers to installation questions:");
+            for answer in &answers {
+                println!("  {}", answer);
             }
         }
-
-        // Display version changes
-        if !version_changes.is_empty() {
-            println!("\nPackages to upgrade or downgrade to their pinned version:");
-            for (name, installed, pin) in &version_changes {
-                println!("  ~ {} {} -> {}", name, installed, pin);
-            }
-        }
-        if pins_changed {
-            println!("\nVersion pins in '{}' will be updated.", pins_path.display());
-            for name in pins::pinned_names(&old_pins) {
-                if desired.get(name).is_none_or(|version| version.is_none()) {
-                    println!("  {} will no longer be pinned", name);
-                }
-            }
-        }
-
-        // Display removals
-        if !to_remove_vec.is_empty() {
-            println!("\nPackages to remove (manually installed, not in config, not baseline):");
-            for package in &to_remove_vec {
-                println!("  - {}", package);
-            }
-        }
-
-        // --- Ask apt what this would really do ---
-        let mut simulation_failed = false;
-        if !no_changes {
-            let staged_pins = if pins_changed {
-                Some(StagedPins::new(&pins_path, &new_pins)?)
-            } else {
-                None
-            };
-            let mut extra_changes: Vec<Change> = Vec::new();
-            let mut problems: Vec<String> = Vec::new();
-            let mut simulate = |args: &[&str]| -> Result<()> {
-                match preview::simulate(args, staged_pins.as_ref())? {
-                    Ok(changes) => extra_changes.extend(changes),
-                    Err(problem) => problems.push(problem),
-                }
-                Ok(())
-            };
-            if !to_install_vec.is_empty() {
-                simulate(&preview::install_args(&to_install_vec, !version_changes.is_empty()))?;
-            }
-            if !to_remove_vec.is_empty() {
-                simulate(&preview::remove_args(&to_remove_vec))?;
-            }
-
-            // Leave out what was already listed above
-            extra_changes.retain(|change| match (&change.old, &change.new) {
-                (_, None) => !to_remove_vec.contains(&change.name),
-                (None, _) => !install_candidates.contains(&&change.name),
-                _ => !version_changes.iter().any(|(name, _, _)| *name == change.name),
-            });
-            if !extra_changes.is_empty() {
-                println!("\nApt would also make these changes (simulated):");
-                for change in &extra_changes {
-                    match (&change.old, &change.new) {
-                        (None, Some(new)) => println!("  + {} {}", change.name, new),
-                        (Some(old), Some(new)) => println!("  ~ {} {} -> {}", change.name, old, new),
-                        _ if desired.contains_key(&change.name) => {
-                            println!("  - {} (WARNING: this package is in your configuration)", change.name)
-                        }
-                        _ => println!("  - {}", change.name),
-                    }
-                }
-            } else if problems.is_empty() {
-                println!("\nApt would make no other changes (simulated).");
-            }
-
-            if !problems.is_empty() {
-                if source_plan.changed.is_empty() {
-                    simulation_failed = true;
-                    println!("\nApt cannot make these changes (simulated):");
-                } else {
-                    println!("\nApt could not simulate this. Packages from new sources are unknown until those are set up:");
-                }
-                for line in problems.iter().flat_map(|problem| problem.lines()) {
-                    println!("  {}", line);
-                }
-            }
-        }
+        let possible = no_changes
+            || show_simulation(&config, &plan, &unused, staged_pins.as_ref(), !source_plan.changed.is_empty())?;
+        drop(staged_pins);
 
         // --- Handle dry run ---
         if self.dry_run {
             println!("\n-- Dry run enabled. No changes will be applied to the system or database. --");
-            if simulation_failed {
+            if !possible {
                 return Err(AptSyncError::Custom(
                     "The configuration cannot be applied. If the package lists are old, run 'sudo apt-get update' first.".to_string(),
                 ));
@@ -373,54 +322,60 @@ impl AptSync {
         }
 
         // --- Confirmation prompt ---
-        let removals_planned = !to_remove_vec.is_empty();
-
-        // Only prompt if there are actual changes to be made
-        if !no_changes {
+        if no_changes {
+            // If no changes, skip apt actions but still run apt update
+            println!("\nNo package changes required. Running package list update only.");
+        } else {
             if !source_plan.changed.is_empty() {
                 println!("\nWARNING: Packages from added sources run as root when installed. Only add sources you trust.");
             }
-            // Adjust warning message based on actions
-            if removals_planned {
+            if !plan.removals().is_empty() || !unused.is_empty() {
                 println!("\nWARNING: This will install and/or REMOVE packages from your system!");
             } else {
                 println!("\nWARNING: This will install packages or change their versions on your system.");
             }
-
-            if !self.skip_prompt {
-                print!("Do you want to continue? [y/N] "); // Simplified prompt
-                io::stdout().flush()?;
-                let mut input = String::new();
-                io::stdin().read_line(&mut input)?;
-                if input.trim().to_lowercase() != "y" {
-                    println!("Operation cancelled by user.");
-                    return Ok(());
-                }
+            if !self.skip_prompt && !confirm()? {
+                println!("Operation cancelled by user.");
+                return Ok(());
             }
-        } else {
-             // If no changes, skip apt actions but still run apt update
-             println!("\nNo package changes required. Running package list update only.");
         }
 
-
         // --- Apply Changes ---
-        let mut errors_occurred = false;
+        self.update_sources(&source_plan)?;
+        if !no_changes && !self.apply(&config, &plan, &pins, &answers, !unused.is_empty(), &tracked)? {
+            println!("\nUpdate process completed with one or more errors.");
+            return Err(AptSyncError::Custom("Update completed with errors.".to_string()));
+        }
+        println!("\nUpdate process completed successfully.");
+        Ok(())
+    }
 
-        // 1. Change the sources, then update the apt package list (always run this)
+    /// The `@debconf` answers for packages that are not installed yet, in debconf's own format.
+    /// Installed packages have already asked their questions.
+    fn pending_answers(&self, config: &Config, plan: &Plan) -> Result<Vec<String>> {
+        let mut answers = Vec::new();
+        if plan.installs.is_empty() {
+            return Ok(answers);
+        }
+        for ((package, question), (kind, value)) in &config.answers {
+            if utils::get_installed_version(package)?.is_none() {
+                answers.push(format!("{} {} {} {}", package, question, kind, value));
+            }
+        }
+        Ok(answers)
+    }
+
+    /// Changes the sources, then updates the package lists.
+    fn update_sources(&self, source_plan: &sources::Plan) -> Result<()> {
         let source_backup = source_plan.apply()?;
         println!("\nUpdating package lists ('apt-get update')...");
         let sources_added = !source_plan.changed.is_empty();
-        let mut update = Command::new("apt-get");
-        update.arg("update");
+        let mut args = vec!["update"];
         if sources_added {
             // By default apt only warns about a bad signature or an unreachable repository
-            update.args(["-o", "APT::Update::Error-Mode=any"]);
+            args.extend(["-o", "APT::Update::Error-Mode=any"]);
         }
-        let update_status = update
-            .status()
-            .map_err(|e| AptSyncError::Custom(format!("Failed to execute 'apt-get update': {}", e)))?;
-
-        if !update_status.success() {
+        if !run("apt-get", &args)? {
             if sources_added {
                 // A bad source makes every later apt command fail, so do not keep it
                 source_backup.restore()?;
@@ -430,101 +385,301 @@ impl AptSync {
             }
             eprintln!("Warning: 'apt-get update' failed. Proceeding, but package information may be outdated.");
         }
-
-        // Only proceed with install/remove if changes were planned
-        if !no_changes {
-
-            // 2. Write the pins first, so apt resolves dependencies with the new set
-            if pins_changed {
-                pins::write(&pins_path, &new_pins)?;
-            }
-
-            // 3. Install missing packages and change versions
-            let mut install_succeeded = true;
-            if !to_install_vec.is_empty() {
-                let pkgs_to_install_str: Vec<&str> = to_install_vec.iter().map(|s| s.as_str()).collect();
-                println!("Installing packages: {}...", pkgs_to_install_str.join(" "));
-                let install_result = Command::new("apt-get")
-                    .args(preview::install_args(&to_install_vec, !version_changes.is_empty()))
-                    .status();
-
-                // Nothing was installed, so do not leave the new pins behind
-                if pins_changed && !matches!(&install_result, Ok(status) if status.success()) {
-                    pins::write(&pins_path, &old_pins)?;
-                }
-                let install_status = install_result
-                    .map_err(|e| AptSyncError::Custom(format!("Failed to execute 'apt-get install': {}", e)))?;
-
-                if !install_status.success() {
-                    eprintln!("Error: 'apt-get install' command failed for one or more packages.");
-                    errors_occurred = true;
-                    install_succeeded = false;
-                }
-            }
-            if install_succeeded && !to_mark_vec.is_empty() {
-                println!("Marking packages as manually installed: {}...", to_mark_vec.join(" "));
-                let mark_status = Command::new("apt-mark")
-                    .arg("manual")
-                    .args(&to_mark_vec)
-                    .status()
-                    .map_err(|e| AptSyncError::Custom(format!("Failed to execute 'apt-mark manual': {}", e)))?;
-                if !mark_status.success() {
-                    eprintln!("Error: 'apt-mark manual' command failed for one or more packages.");
-                    errors_occurred = true;
-                }
-            }
-
-            // 4. Perform removals (only if install step didn't have critical errors AND removals are planned)
-            let mut remove_succeeded = true;
-            if install_succeeded && removals_planned { // Check removals_planned explicitly
-                let pkgs_to_remove_str: Vec<&str> = to_remove_vec.iter().map(|s| s.as_str()).collect();
-                println!("Removing packages not in configuration: {}...", pkgs_to_remove_str.join(" "));
-                let remove_status = Command::new("apt-get")
-                    .args(preview::remove_args(&to_remove_vec))
-                    .status()
-                    .map_err(|e| AptSyncError::Custom(format!("Failed to execute 'apt-get remove': {}", e)))?;
-
-                if !remove_status.success() {
-                    eprintln!("Error: 'apt-get remove' command failed for one or more packages.");
-                    errors_occurred = true;
-                    remove_succeeded = false;
-                }
-            }
-
-            // 5. Update Database State (only if corresponding apt command succeeded)
-            println!("\nUpdating database state...");
-            if install_succeeded {
-                for pkg_name in &desired_packages {
-                    if let Err(e) = mark_package_installed(&self.db_path, pkg_name) {
-                         eprintln!("Error marking package '{}' as managed in database: {}", pkg_name, e);
-                         errors_occurred = true;
-                    }
-                }
-            } else {
-                 println!("Skipping database update for installed packages due to apt install errors.");
-            }
-
-            if remove_succeeded && removals_planned { // Check removals_planned again
-                 for pkg_name in &to_remove_vec {
-                     if let Err(e) = remove_package_tracking(&self.db_path, pkg_name) {
-                         eprintln!("Error removing tracking for package '{}' from database: {}", pkg_name, e);
-                         errors_occurred = true;
-                     }
-                 }
-            } else if !remove_succeeded && removals_planned { // Only print skip message if removals were attempted and failed
-                 println!("Skipping database update for removed packages due to apt remove errors.");
-            }
-        }
-
-
-        // --- Final Status ---
-        if errors_occurred {
-             println!("\nUpdate process completed with one or more errors.");
-             return Err(AptSyncError::Custom("Update completed with errors.".to_string()));
-        } else {
-             println!("\nUpdate process completed successfully.");
-        }
-
         Ok(())
     }
+
+    /// Applies the package changes. Returns whether everything succeeded.
+    fn apply(
+        &self,
+        config: &Config,
+        plan: &Plan,
+        pins: &PinChange,
+        answers: &[String],
+        autoremove: bool,
+        tracked: &HashMap<String, bool>,
+    ) -> Result<bool> {
+        let mut success = true;
+
+        // 1. Write the pins first, so apt resolves dependencies with the new set
+        pins.apply()?;
+
+        // 2. Install missing packages and change versions
+        if let Err(e) = self.install(plan, answers) {
+            // Do not leave pins behind for versions that were not installed
+            pins.undo()?;
+            eprintln!("Error: {}", e);
+            eprintln!("Nothing was removed, and the previous version pins were restored.");
+            return Ok(false);
+        }
+
+        // 3. Before removing anything, so these do not count as unused dependencies
+        if !plan.mark.is_empty() {
+            println!("Marking packages as manually installed: {}...", plan.mark.join(" "));
+            let mut args = vec!["manual"];
+            args.extend(plan.mark.iter().map(String::as_str));
+            if !run("apt-mark", &args)? {
+                eprintln!("Error: 'apt-mark manual' command failed for one or more packages.");
+                // Removing unused dependencies could now remove these
+                return Ok(false);
+            }
+        }
+
+        // 4. Perform removals, except for what the new packages turn out to need
+        let mut plan = plan.clone();
+        plan.spare_needed(config)?;
+        if !plan.needed.is_empty() {
+            println!("Marking packages as automatically installed: {}...", plan.needed.join(" "));
+            let mut args = vec!["auto"];
+            args.extend(plan.needed.iter().map(String::as_str));
+            if !run("apt-mark", &args)? {
+                eprintln!("Error: 'apt-mark auto' command failed for one or more packages.");
+                success = false;
+            }
+        }
+        let removals = plan.removals();
+        let mut removed = true;
+        if !removals.is_empty() || autoremove {
+            println!("Removing packages: {}...", if removals.is_empty() { "unused dependencies".to_string() } else { removals.join(" ") });
+            removed = run("apt-get", &preview::remove_args(&removals, autoremove))?;
+            if !removed {
+                eprintln!("Error: 'apt-get' could not remove one or more packages.");
+                success = false;
+            }
+        }
+
+        // 5. Update the database
+        println!("\nUpdating database state...");
+        for name in config.packages.keys() {
+            if let Err(e) = mark_package_installed(&self.db_path, name) {
+                eprintln!("Error marking package '{}' as managed in database: {}", name, e);
+                success = false;
+            }
+        }
+        if removed {
+            for name in removals.iter().filter(|name| tracked.contains_key(*name)) {
+                if let Err(e) = remove_package_tracking(&self.db_path, name) {
+                    eprintln!("Error removing tracking for package '{}' from database: {}", name, e);
+                    success = false;
+                }
+            }
+        } else {
+            println!("Skipping database update for removed packages due to apt remove errors.");
+        }
+        Ok(success)
+    }
+
+    fn install(&self, plan: &Plan, answers: &[String]) -> Result<()> {
+        if !answers.is_empty() {
+            debconf::apply(answers)?;
+        }
+        for (recommends, group) in plan.install_groups() {
+            let args = preview::install_args(&group, recommends);
+            println!("Running 'apt-get {}'...", args.join(" "));
+            if !run("apt-get", &args)? {
+                return Err(AptSyncError::Custom("'apt-get install' command failed for one or more packages.".to_string()));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The change to our apt preferences file.
+struct PinChange {
+    path: PathBuf,
+    old: String,
+    new: String,
+}
+
+impl PinChange {
+    fn is_needed(&self) -> bool {
+        self.old != self.new
+    }
+
+    fn apply(&self) -> Result<()> {
+        if self.is_needed() { pins::write(&self.path, &self.new) } else { Ok(()) }
+    }
+
+    fn undo(&self) -> Result<()> {
+        if self.is_needed() { pins::write(&self.path, &self.old) } else { Ok(()) }
+    }
+
+    fn show(&self) {
+        if !self.is_needed() {
+            return;
+        }
+        println!("\nVersion pins and exclusions in '{}' will be updated.", self.path.display());
+        for (name, excluded) in pins::entries(&self.old).difference(&pins::entries(&self.new)) {
+            println!("  {} will no longer be {}", name, if *excluded { "excluded" } else { "pinned" });
+        }
+    }
+}
+
+/// Runs a command with its output on the terminal. Returns whether it succeeded.
+fn run(program: &str, args: &[&str]) -> Result<bool> {
+    let status = Command::new(program)
+        .args(args)
+        .status()
+        .map_err(|e| AptSyncError::Custom(format!("Failed to execute '{} {}': {}", program, args[0], e)))?;
+    Ok(status.success())
+}
+
+fn confirm() -> Result<bool> {
+    print!("Do you want to continue? [y/N] ");
+    io::stdout().flush()?;
+    let mut input = String::new();
+    io::stdin().read_line(&mut input)?;
+    Ok(input.trim().to_lowercase() == "y")
+}
+
+fn current_release() -> String {
+    utils::get_codename().unwrap_or_else(|| "unknown".to_string())
+}
+
+/// Dependencies that `@autoremove` will remove, or nothing without that directive.
+fn unused_dependencies(config: &Config, plan: &Plan, pins: Option<&StagedPins>) -> Result<Vec<String>> {
+    if !config.autoremove {
+        return Ok(Vec::new());
+    }
+    let mut unused = preview::unused_dependencies(&plan.removals(), pins)?;
+    // Configured packages are marked as manually installed before anything is removed
+    unused.retain(|name| !config.packages.contains_key(name));
+    Ok(unused)
+}
+
+fn show_sources(source_plan: &sources::Plan) {
+    if source_plan.is_empty() {
+        return;
+    }
+    println!("\nPackage sources to change:");
+    for (name, source) in &source_plan.changed {
+        println!("  + {}: {}", name, source.describe());
+    }
+    for name in &source_plan.removed {
+        println!("  - {}", name);
+    }
+}
+
+fn show_plan(config: &Config, plan: &Plan, unused: &[String]) {
+    let show_list = |title: &str, names: &[String]| {
+        if !names.is_empty() {
+            println!("\n{}:", title);
+            for name in names {
+                println!("  - {}", name);
+            }
+        }
+    };
+
+    let (changes, missing): (Vec<_>, Vec<_>) = plan.installs.iter().partition(|i| i.installed.is_some());
+    if !missing.is_empty() || !plan.mark.is_empty() {
+        println!("\nPackages to install (from config):");
+        for install in missing {
+            match &install.target {
+                Some(target) if config.packages[&install.name].from.as_ref() == Some(target) => {
+                    println!("  + {} (from {})", install.name, target)
+                }
+                Some(target) => println!("  + {} (version {})", install.name, target),
+                None => println!("  + {}", install.name),
+            }
+        }
+        for name in &plan.mark {
+            println!("  + {} (already installed, will be marked as manually installed)", name);
+        }
+    }
+    if !changes.is_empty() {
+        println!("\nPackages to change to their configured or locked version:");
+        for install in changes {
+            println!(
+                "  ~ {} {} -> {}",
+                install.name,
+                install.installed.as_deref().unwrap_or("?"),
+                install.target.as_deref().unwrap_or("?")
+            );
+        }
+    }
+    show_list("Packages to remove (excluded with '!' in the configuration)", &plan.excluded);
+    show_list("Packages to remove (manually installed, not in config)", &plan.undeclared);
+    show_list("Unused dependencies to remove (@autoremove)", unused);
+
+    if !plan.needed.is_empty() {
+        println!("\nNot in the configuration, but needed by other packages. These will be marked as automatically installed:");
+        println!("  {}", plan.needed.join(" "));
+    }
+    if !plan.protected.is_empty() {
+        println!("\nNot in the configuration, but kept because the system needs them: {}", plan.protected.join(" "));
+    }
+    if !plan.newer_than_lock.is_empty() {
+        println!("\nNewer than in '{}' (kept, run 'aptsync lock' to record them):", LOCK_FILE);
+        for (name, installed, locked) in &plan.newer_than_lock {
+            println!("  {} {} (locked: {})", name, installed, locked);
+        }
+    }
+    if !plan.not_locked.is_empty() {
+        println!("\nNot in '{}' yet, run 'aptsync lock' after updating: {}", LOCK_FILE, plan.not_locked.join(" "));
+    }
+}
+
+/// Shows what apt would do beyond the plan. Returns false if apt cannot make the changes.
+fn show_simulation(
+    config: &Config,
+    plan: &Plan,
+    unused: &[String],
+    pins: Option<&StagedPins>,
+    sources_added: bool,
+) -> Result<bool> {
+    let removals = plan.removals();
+    let mut extra_changes: Vec<Change> = Vec::new();
+    let mut problems: Vec<String> = Vec::new();
+    let mut simulate = |args: &[&str]| -> Result<()> {
+        match preview::simulate(args, pins)? {
+            Ok(changes) => {
+                for change in changes {
+                    if !extra_changes.contains(&change) {
+                        extra_changes.push(change);
+                    }
+                }
+            }
+            Err(problem) => problems.push(problem),
+        }
+        Ok(())
+    };
+    for (recommends, group) in plan.install_groups() {
+        simulate(&preview::install_args(&group, recommends))?;
+    }
+    if !removals.is_empty() {
+        simulate(&preview::remove_args(&removals, false))?;
+    }
+
+    // Leave out what was already listed
+    extra_changes.retain(|change| match change.new {
+        None => !removals.contains(&change.name) && !unused.contains(&change.name),
+        Some(_) => !plan.installs.iter().any(|install| install.name == change.name),
+    });
+    if !extra_changes.is_empty() {
+        println!("\nApt would also make these changes (simulated):");
+        for change in &extra_changes {
+            match (&change.old, &change.new) {
+                (None, Some(new)) => println!("  + {} {}", change.name, new),
+                (Some(old), Some(new)) => println!("  ~ {} {} -> {}", change.name, old, new),
+                _ if config.packages.contains_key(&change.name) => {
+                    println!("  - {} (WARNING: this package is in your configuration)", change.name)
+                }
+                _ => println!("  - {}", change.name),
+            }
+        }
+    } else if problems.is_empty() {
+        println!("\nApt would make no other changes (simulated).");
+    }
+
+    if problems.is_empty() {
+        return Ok(true);
+    }
+    if sources_added {
+        println!("\nApt could not simulate this. Packages from new sources are unknown until those are set up:");
+    } else {
+        println!("\nApt cannot make these changes (simulated):");
+    }
+    for line in problems.iter().flat_map(|problem| problem.lines()) {
+        println!("  {}", line);
+    }
+    Ok(sources_added)
 }
